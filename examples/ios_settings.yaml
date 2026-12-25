@@ -1,0 +1,23 @@
+appId: com.apple.Preferences
+---
+- launchApp
+- waitForAnimationToEnd
+- swipe:
+    start: "196,680"
+    end: "196,200"
+    duration: 250
+- swipe:
+    start: "196,220"
+    end: "196,700"
+    duration: 250
+- tapOn:
+    point: "196,368"
+- sleep: 350
+- tapOn:
+    point: "40,82"
+- sleep: 350
+- tapOn:
+    point: "180,795"
+- sleep: 400
+- inputText: "general"
+- takeScreenshot: /tmp/yubi-ios-settings.png

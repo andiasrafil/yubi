@@ -1,0 +1,119 @@
+# yubi (指)
+
+**Zero-dependency native UI automation CLI, E2E flow runner, and MCP server for iOS Simulator & Android Emulator.**
+
+One **`543 KB`** single binary built in pure Rust + a tiny Objective-C bridge (`zero crates`, `no Node.js`, `no Python`, `no JVM`, `no FBSimulatorControl`, `no idb`).
+
+- **iOS Simulator:** Direct `CoreSimulator.framework` + `SimulatorKit.framework` (`IndigoHID`) with a resident Unix-socket daemon (`yubi serve`) — **`49.9 ms` taps** (**134x faster than XCTest**). *(Tested on standard single-display iOS Simulators such as iPhone 16; multi-display foldable simulators are not yet supported.)*
+- **Android Emulator:** Direct **ADB Wire Protocol over TCP (`127.0.0.1:5037`)** + persistent-shell daemon (`yubi serve`) — **`14.7 ms` taps**, **`6.5 ms` typing**, zero `adb` subprocess.
+- **Maestro-Compatible YAML Flows & Batch Runner:** Run `.flow` or Maestro-subset `.yaml` (`appId`, `launchApp`, `clearState`, `tapOn`, `inputText`, `swipe`, `pressKey`, `openLink`, `waitForAnimationToEnd`, `assertVisible`, `assertNotVisible`, `takeScreenshot`, `runFlow`, `${ENV_VAR}`) with `yubi test <dir/> --junit report.xml`.
+- **Native MCP Server (`yubi mcp`):** Built-in JSON-RPC 2.0 stdio server exposing 8 tools to Claude Code, Cursor, or Antigravity with **`3.29 ms`** cold startup.
+
+---
+
+## Benchmarks (Final `543.3 KB` Binary, Apple Silicon Mac)
+
+### 1. Live iOS Simulator (`iPhone 16`, iOS 27.2)
+
+| Operation | Baseline | `yubi` | Speedup |
+|---|---:|---:|---:|
+| **`tap` (daemon HID)** | `6,685.4 ms` (XCTest) | **`49.9 ms`** (min `46.7 ms`) | **133.9x** |
+| **`tap` (one-shot HID)** | `6,685.4 ms` (XCTest) | **`300.4 ms`** | **22.3x** |
+| **`mcp` (cold init + live iOS `yubi_tap`)** | — | **`77.3 ms`** (min `41.9 ms`) | — |
+| **6-step Maestro `.yaml` flow** | — | **`909.2 ms`** (`0.91 s`) | — |
+| **25-step rich E2E flow** *(pure action)* | `31.84 s` (XCTest) | **`2.74 s`** | **11.6x** |
+| **`devices` (iOS + Android)** | `333.5 ms` (`xcrun simctl`) | **`251.6 ms`** | **1.33x** |
+
+### 2. Live Android Emulator (`livewell_test` AVD, headless `-read-only`)
+
+| Operation | Baseline (`adb`) | `yubi` | Speedup |
+|---|---:|---:|---:|
+| **`tap` (Android daemon)** | `68.1 ms` (`adb shell input tap`) | **`14.7 ms`** (min `8.3 ms`) | **4.64x** |
+| **`type "yubi"` (Android daemon)** | `366.2 ms` (`adb shell input text`) | **`6.5 ms`** (min `5.3 ms`) | **56.3x** |
+| **`mcp` (cold init + live Android `yubi_tap`)** | — | **`7.5 ms`** (min `5.1 ms`) | — |
+| **6-step Maestro `.yaml` flow** | `1,112.6 ms` (6x `adb`) | **`895.9 ms`** | **1.24x** |
+
+### 3. CLI, Parsing, YAML & MCP Overhead (Offline, n=20–30)
+
+| Operation | Median | Min |
+|---|---:|---:|
+| **`version`** (CLI cold startup) | **`3.73 ms`** | `3.28 ms` |
+| **`mcp`** (cold init + `tools/list`, 8 tools) | **`3.29 ms`** | `3.04 ms` |
+| **`test`** (Maestro YAML + `runFlow` + `${ENV_VAR}` + JUnit XML) | **`3.58 ms`** | `3.33 ms` |
+| **`describe-ui`** (500-node Android XML + TSV ref cache) | **`4.72 ms`** | `4.35 ms` |
+| **`tap @e250`** / **`tap --label`** (cached ref lookup) | **`3.51–3.57 ms`** | `3.29 ms` |
+
+---
+
+## Quick Usage
+
+```bash
+# Auto-detects iOS (UDID) vs Android (serial)
+yubi devices
+
+# Actions (works identically on iOS & Android)
+yubi tap    -t <UDID|SERIAL> -x 196 -y 368
+yubi tap    -t <UDID|SERIAL> @e1               # cached ref from describe-ui
+yubi tap    -t <UDID|SERIAL> --label "General" # semantic label lookup
+yubi tap    -t <UDID|SERIAL> --id "login_btn"  # semantic accessibility ID
+yubi swipe  -t <UDID|SERIAL> --x1 196 --y1 680 --x2 196 --y2 200
+yubi type   -t <UDID|SERIAL> --text "general"
+yubi button -t <UDID|SERIAL> home
+yubi wait-idle   -t <UDID|SERIAL> --timeout 10
+yubi wait-for    -t <UDID|SERIAL> "Dashboard" --timeout 10
+yubi screenshot  -t <UDID|SERIAL> -o /tmp/screen.png
+yubi open-url    -t <UDID|SERIAL> "myapp://home"
+
+# Resident daemon mode (~50 ms iOS tap, ~14 ms Android tap)
+yubi serve -t <UDID|SERIAL>
+yubi stop  -t <UDID|SERIAL>
+
+# Run single flow or batch folder suite (.flow & Maestro .yaml)
+yubi flow -t <UDID|SERIAL> flows/login.yaml
+yubi test -t <UDID|SERIAL> flows/ --junit report.xml
+```
+
+### Maestro-Style YAML Flow Example
+
+```yaml
+appId: com.example.app
+---
+- clearState
+- launchApp
+- waitForAnimationToEnd
+- runFlow: sub/login.yaml
+- tapOn:
+    id: "email_input"
+- inputText: "${TEST_EMAIL}"
+- swipe:
+    start: "196,680"
+    end: "196,200"
+    duration: 250
+- assertVisible: "Dashboard"
+- takeScreenshot: /tmp/dashboard.png
+- pressKey: home
+```
+
+### MCP Server Configuration (Claude Code / Cursor / Antigravity)
+
+```json
+{
+  "mcpServers": {
+    "yubi": {
+      "command": "yubi",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+## Build from Source
+
+```bash
+cargo build --release
+# -> target/release/yubi (~543 KB single binary, zero external crates)
+```
+
+## License
+
+MIT

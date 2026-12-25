@@ -1,0 +1,611 @@
+#import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#import <dlfcn.h>
+#import <stdlib.h>
+#import <string.h>
+
+// MARK: - IndigoHID C function typedefs (loaded via dlsym from SimulatorKit)
+
+// IndigoHIDMessageForMouseNSEvent(CGPoint *p0, CGPoint *p1, int target, int eventType, int flags, double width, double h1, double height)
+typedef void *(*IndigoMouseFn)(CGPoint *p0, CGPoint *p1, int32_t target, int32_t eventType, int32_t flags, double w, double h1, double h2);
+// IndigoHIDMessageForButton(int keyCode, int op, int target)
+typedef void *(*IndigoButtonFn)(int32_t keyCode, int32_t op, int32_t target);
+// IndigoHIDMessageForKeyboardArbitrary(uint32_t keyCode, int32_t op)
+typedef void *(*IndigoKeyboardFn)(uint32_t keyCode, int32_t op);
+
+// Event types used by IndigoHIDMessageForMouseNSEvent
+enum {
+    INDIGO_TARGET_HARDWARE = 0x32,
+    INDIGO_TOUCH_DOWN      = 1, // NSEventTypeLeftMouseDown
+    INDIGO_TOUCH_UP        = 2, // NSEventTypeLeftMouseUp
+    INDIGO_TOUCH_DRAG      = 6, // NSEventTypeLeftMouseDragged
+    INDIGO_KEY_DOWN        = 1,
+    INDIGO_KEY_UP          = 2,
+};
+
+// MARK: - Global cached handles (makes daemon mode zero-overhead after first call)
+
+static BOOL g_loaded = NO;
+static IndigoMouseFn g_indigoMouse = NULL;
+static IndigoButtonFn g_indigoButton = NULL;
+static IndigoKeyboardFn g_indigoKeyboard = NULL;
+static id g_serviceContext = nil;
+static NSMutableDictionary<NSString *, id> *g_hidClients = nil;
+
+static BOOL ensure_frameworks(char **err_out) {
+    if (g_loaded) return YES;
+
+    void *cs = dlopen("/Library/Developer/PrivateFrameworks/CoreSimulator.framework/CoreSimulator", RTLD_NOW);
+    if (!cs) {
+        if (err_out) *err_out = strdup("Failed to dlopen CoreSimulator.framework");
+        return NO;
+    }
+
+    const char *sk_paths[] = {
+        "/Applications/Xcode.app/Contents/SharedFrameworks/SimulatorKit.framework/SimulatorKit",
+        "/Library/Developer/PrivateFrameworks/SimulatorKit.framework/SimulatorKit",
+        NULL
+    };
+    void *sk = NULL;
+    for (int i = 0; sk_paths[i] != NULL; i++) {
+        sk = dlopen(sk_paths[i], RTLD_NOW);
+        if (sk) break;
+    }
+    if (!sk) {
+        if (err_out) *err_out = strdup("Failed to dlopen SimulatorKit.framework");
+        return NO;
+    }
+
+    dlopen("/System/Library/PrivateFrameworks/AccessibilityPlatformTranslation.framework/AccessibilityPlatformTranslation", RTLD_NOW);
+
+    g_indigoMouse = (IndigoMouseFn)dlsym(sk, "IndigoHIDMessageForMouseNSEvent");
+    g_indigoButton = (IndigoButtonFn)dlsym(sk, "IndigoHIDMessageForButton");
+    g_indigoKeyboard = (IndigoKeyboardFn)dlsym(sk, "IndigoHIDMessageForKeyboardArbitrary");
+    if (!g_indigoMouse) {
+        if (err_out) *err_out = strdup("IndigoHIDMessageForMouseNSEvent symbol not found");
+        return NO;
+    }
+
+    Class ctxCls = objc_getClass("SimServiceContext");
+    NSError *err = nil;
+    SEL sharedSel = sel_registerName("sharedServiceContextForDeveloperDir:error:");
+    g_serviceContext = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(
+        (id)ctxCls, sharedSel, @"/Applications/Xcode.app/Contents/Developer", &err
+    );
+    if (!g_serviceContext) {
+        NSString *msg = err ? err.localizedDescription : @"SimServiceContext init failed";
+        if (err_out) *err_out = strdup(msg.UTF8String);
+        return NO;
+    }
+
+    g_hidClients = [NSMutableDictionary dictionary];
+    g_loaded = YES;
+    return YES;
+}
+
+static id get_device_set(char **err_out) {
+    NSError *err = nil;
+    SEL setSel = sel_registerName("defaultDeviceSetWithError:");
+    id deviceSet = ((id (*)(id, SEL, NSError **))objc_msgSend)(g_serviceContext, setSel, &err);
+    if (!deviceSet && err_out) {
+        NSString *msg = err ? err.localizedDescription : @"defaultDeviceSetWithError failed";
+        *err_out = strdup(msg.UTF8String);
+    }
+    return deviceSet;
+}
+
+static id find_device(const char *udid_c, char **err_out) {
+    id deviceSet = get_device_set(err_out);
+    if (!deviceSet) return nil;
+
+    SEL mapSel = sel_registerName("devicesByUDID");
+    NSDictionary *byUDID = ((id (*)(id, SEL))objc_msgSend)(deviceSet, mapSel);
+    NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:[NSString stringWithUTF8String:udid_c]];
+    id device = uuid ? byUDID[uuid] : nil;
+    if (!device && err_out) {
+        NSString *msg = [NSString stringWithFormat:@"Simulator UDID not found: %s", udid_c];
+        *err_out = strdup(msg.UTF8String);
+    }
+    return device;
+}
+
+static CGSize get_device_screen_points(id device) {
+    id devType = ((id (*)(id, SEL))objc_msgSend)(device, sel_registerName("deviceType"));
+    if (!devType) return CGSizeMake(393.0, 852.0);
+    CGSize px = ((CGSize (*)(id, SEL))objc_msgSend)(devType, sel_registerName("mainScreenSize"));
+    float scale = ((float (*)(id, SEL))objc_msgSend)(devType, sel_registerName("mainScreenScale"));
+    if (scale <= 0.0f) scale = 3.0f;
+    if (px.width <= 0.0 || px.height <= 0.0) return CGSizeMake(393.0, 852.0);
+    return CGSizeMake(px.width / (double)scale, px.height / (double)scale);
+}
+
+static id get_hid_client(const char *udid_c, id device, char **err_out) {
+    NSString *key = [NSString stringWithUTF8String:udid_c];
+    id existing = g_hidClients[key];
+    if (existing) return existing;
+
+    Class hidCls = objc_getClass("_TtC12SimulatorKit24SimDeviceLegacyHIDClient");
+    if (!hidCls) hidCls = objc_getClass("SimDeviceLegacyHIDClient");
+    if (!hidCls) {
+        if (err_out) *err_out = strdup("SimDeviceLegacyHIDClient class not found");
+        return nil;
+    }
+
+    NSError *err = nil;
+    id allocObj = ((id (*)(id, SEL))objc_msgSend)((id)hidCls, sel_registerName("alloc"));
+    id client = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(
+        allocObj, sel_registerName("initWithDevice:error:"), device, &err
+    );
+    if (!client) {
+        NSString *msg = err ? err.localizedDescription : @"SimDeviceLegacyHIDClient initWithDevice failed";
+        if (err_out) *err_out = strdup(msg.UTF8String);
+        return nil;
+    }
+    g_hidClients[key] = client;
+    return client;
+}
+
+static BOOL send_hid_message_sync(id client, void *msg, char **err_out) {
+    if (!msg) {
+        if (err_out) *err_out = strdup("IndigoHIDMessage returned NULL");
+        return NO;
+    }
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSError *sendErr = nil;
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+
+    SEL sendSel = sel_registerName("sendWithMessage:freeWhenDone:completionQueue:completion:");
+    void (^completion)(NSError *) = ^(NSError *e) {
+        sendErr = e;
+        dispatch_semaphore_signal(sem);
+    };
+    ((void (*)(id, SEL, void *, BOOL, dispatch_queue_t, id))objc_msgSend)(
+        client, sendSel, msg, YES, q, completion
+    );
+
+    long timedOut = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+    if (timedOut != 0) {
+        if (err_out) *err_out = strdup("HID send timed out");
+        return NO;
+    }
+    if (sendErr) {
+        if (err_out) *err_out = strdup(sendErr.localizedDescription.UTF8String);
+        return NO;
+    }
+    return YES;
+}
+
+// MARK: - Accessibility Bridge Delegate for AXPTranslator (AXPTranslationTokenDelegateHelper)
+
+typedef id (^BonsaiAXBridgeBlock)(id request);
+
+@interface BonsaiAXBridge : NSObject
+@property (nonatomic, strong) id simDevice;
+@end
+
+@implementation BonsaiAXBridge
+- (BonsaiAXBridgeBlock)accessibilityTranslationDelegateBridgeCallbackWithToken:(NSString *)token {
+    id device = self.simDevice;
+    return ^id(id request) {
+        if (!device || !request) return nil;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block id result = nil;
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+        SEL sendSel = sel_registerName("sendAccessibilityRequestAsync:completionQueue:completionHandler:");
+        ((void (*)(id, SEL, id, dispatch_queue_t, id))objc_msgSend)(
+            device, sendSel, request, q, ^(id response) {
+                result = response;
+                dispatch_semaphore_signal(sem);
+            }
+        );
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+        return result;
+    };
+}
+- (id)accessibilityTranslationRootParentWithToken:(NSString *)token {
+    return nil;
+}
+- (CGRect)accessibilityTranslationConvertPlatformFrameToSystem:(CGRect)rect withToken:(NSString *)token {
+    return rect;
+}
+@end
+
+static NSMutableDictionary<NSString *, BonsaiAXBridge *> *g_axBridges = nil;
+
+static void collect_ax_element(id elem, NSMutableArray *out, int depth) {
+    if (!elem || depth > 25 || out.count > 1000) return;
+
+    NSString *role = @"";
+    NSString *label = @"";
+    NSString *identifier = @"";
+    NSString *value = @"";
+    BOOL enabled = YES;
+    CGRect frame = CGRectZero;
+
+    if ([elem respondsToSelector:@selector(accessibilityRole)]) {
+        id r = [elem performSelector:@selector(accessibilityRole)];
+        if ([r isKindOfClass:[NSString class]]) role = r;
+    }
+    if ([elem respondsToSelector:@selector(accessibilityLabel)]) {
+        id l = [elem performSelector:@selector(accessibilityLabel)];
+        if ([l isKindOfClass:[NSString class]]) label = l;
+    }
+    if (label.length == 0 && [elem respondsToSelector:@selector(accessibilityTitle)]) {
+        id t = [elem performSelector:@selector(accessibilityTitle)];
+        if ([t isKindOfClass:[NSString class]]) label = t;
+    }
+    if ([elem respondsToSelector:@selector(accessibilityIdentifier)]) {
+        id ident = [elem performSelector:@selector(accessibilityIdentifier)];
+        if ([ident isKindOfClass:[NSString class]]) identifier = ident;
+    }
+    if ([elem respondsToSelector:@selector(accessibilityValue)]) {
+        id v = [elem performSelector:@selector(accessibilityValue)];
+        if (v) value = [NSString stringWithFormat:@"%@", v];
+    }
+    if ([elem respondsToSelector:@selector(isAccessibilityEnabled)]) {
+        enabled = ((BOOL (*)(id, SEL))objc_msgSend)(elem, @selector(isAccessibilityEnabled));
+    }
+    if ([elem respondsToSelector:@selector(accessibilityFrame)]) {
+        frame = ((CGRect (*)(id, SEL))objc_msgSend)(elem, @selector(accessibilityFrame));
+    }
+
+    if (frame.size.width > 0 && frame.size.height > 0 &&
+        (role.length > 0 || label.length > 0 || identifier.length > 0)) {
+        [out addObject:@{
+            @"role": role ?: @"",
+            @"identifier": identifier ?: @"",
+            @"label": label ?: @"",
+            @"value": value ?: @"",
+            @"enabled": @(enabled),
+            @"frame": @{
+                @"x": @((int)frame.origin.x),
+                @"y": @((int)frame.origin.y),
+                @"width": @((int)frame.size.width),
+                @"height": @((int)frame.size.height),
+            }
+        }];
+    }
+
+    if ([elem respondsToSelector:@selector(accessibilityChildren)]) {
+        id children = [elem performSelector:@selector(accessibilityChildren)];
+        if ([children isKindOfClass:[NSArray class]]) {
+            for (id child in (NSArray *)children) {
+                collect_ax_element(child, out, depth + 1);
+            }
+        }
+    }
+}
+
+// MARK: - Exported C ABI for Rust
+
+char *sim_list_devices_json(char **err_out) {
+    @autoreleasepool {
+        if (!ensure_frameworks(err_out)) return NULL;
+        id deviceSet = get_device_set(err_out);
+        if (!deviceSet) return NULL;
+
+        NSArray *devices = ((id (*)(id, SEL))objc_msgSend)(deviceSet, sel_registerName("devices"));
+        NSMutableArray *out = [NSMutableArray array];
+        for (id dev in devices) {
+            NSUUID *udid = ((id (*)(id, SEL))objc_msgSend)(dev, sel_registerName("UDID"));
+            NSString *name = ((id (*)(id, SEL))objc_msgSend)(dev, sel_registerName("name"));
+            NSString *stateStr = ((id (*)(id, SEL))objc_msgSend)(dev, sel_registerName("stateString"));
+            CGSize pts = get_device_screen_points(dev);
+            [out addObject:@{
+                @"udid": udid ? udid.UUIDString : @"",
+                @"name": name ?: @"",
+                @"state": stateStr ?: @"",
+                @"width": @((int)pts.width),
+                @"height": @((int)pts.height),
+            }];
+        }
+        NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
+        NSString *s = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+        return strdup(s ? s.UTF8String : "[]");
+    }
+}
+
+int sim_tap(const char *udid, double x, double y, char **err_out) {
+    @autoreleasepool {
+        if (!ensure_frameworks(err_out)) return -1;
+        id device = find_device(udid, err_out);
+        if (!device) return -1;
+        id client = get_hid_client(udid, device, err_out);
+        if (!client) return -1;
+
+        CGSize pts = get_device_screen_points(device);
+        CGPoint pt = CGPointMake(x, y);
+
+        void *downMsg = g_indigoMouse(&pt, NULL, INDIGO_TARGET_HARDWARE, INDIGO_TOUCH_DOWN, 0, pts.width, pts.height, pts.height);
+        if (!send_hid_message_sync(client, downMsg, err_out)) return -1;
+
+        usleep(25000); // 25ms natural tap press
+
+        void *upMsg = g_indigoMouse(&pt, NULL, INDIGO_TARGET_HARDWARE, INDIGO_TOUCH_UP, 0, pts.width, pts.height, pts.height);
+        if (!send_hid_message_sync(client, upMsg, err_out)) return -1;
+
+        return 0;
+    }
+}
+
+int sim_swipe(const char *udid, double x1, double y1, double x2, double y2, int steps, int duration_ms, char **err_out) {
+    @autoreleasepool {
+        if (!ensure_frameworks(err_out)) return -1;
+        id device = find_device(udid, err_out);
+        if (!device) return -1;
+        id client = get_hid_client(udid, device, err_out);
+        if (!client) return -1;
+
+        if (steps < 2) steps = 10;
+        if (duration_ms < 200) duration_ms = 250;
+        CGSize pts = get_device_screen_points(device);
+
+        CGPoint pStart = CGPointMake(x1, y1);
+        void *downMsg = g_indigoMouse(&pStart, NULL, INDIGO_TARGET_HARDWARE, INDIGO_TOUCH_DOWN, 0, pts.width, pts.height, pts.height);
+        if (!send_hid_message_sync(client, downMsg, err_out)) return -1;
+
+        useconds_t step_us = (useconds_t)((duration_ms * 1000) / steps);
+        if (step_us < 20000) step_us = 20000; // >= 20ms to clear IndigoHID's 16ms drag throttle
+        for (int i = 1; i <= steps; i++) {
+            usleep(step_us);
+            double t = (double)i / (double)steps;
+            CGPoint p = CGPointMake(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t);
+            void *dragMsg = g_indigoMouse(&p, NULL, INDIGO_TARGET_HARDWARE, INDIGO_TOUCH_DRAG, 0, pts.width, pts.height, pts.height);
+            if (!dragMsg) continue;
+            if (!send_hid_message_sync(client, dragMsg, err_out)) return -1;
+        }
+
+        usleep(20000);
+        CGPoint pEnd = CGPointMake(x2, y2);
+        void *upMsg = g_indigoMouse(&pEnd, NULL, INDIGO_TARGET_HARDWARE, INDIGO_TOUCH_UP, 0, pts.width, pts.height, pts.height);
+        if (!send_hid_message_sync(client, upMsg, err_out)) return -1;
+        return 0;
+    }
+}
+
+int sim_button(const char *udid, int key_code, char **err_out) {
+    @autoreleasepool {
+        if (!ensure_frameworks(err_out)) return -1;
+        if (!g_indigoButton) {
+            if (err_out) *err_out = strdup("IndigoHIDMessageForButton symbol not found");
+            return -1;
+        }
+        id device = find_device(udid, err_out);
+        if (!device) return -1;
+        id client = get_hid_client(udid, device, err_out);
+        if (!client) return -1;
+
+        void *downMsg = g_indigoButton(key_code, 1, INDIGO_TARGET_HARDWARE);
+        if (!send_hid_message_sync(client, downMsg, err_out)) return -1;
+        usleep(50000);
+        void *upMsg = g_indigoButton(key_code, 2, INDIGO_TARGET_HARDWARE);
+        if (!send_hid_message_sync(client, upMsg, err_out)) return -1;
+        return 0;
+    }
+}
+
+static uint32_t ascii_to_usb_hid(char c, BOOL *need_shift) {
+    *need_shift = NO;
+    if (c >= 'a' && c <= 'z') return (uint32_t)(0x04 + (c - 'a'));
+    if (c >= 'A' && c <= 'Z') { *need_shift = YES; return (uint32_t)(0x04 + (c - 'A')); }
+    if (c >= '1' && c <= '9') return (uint32_t)(0x1E + (c - '1'));
+    if (c == '0') return 0x27;
+    switch (c) {
+        case '\n': case '\r': return 0x28;
+        case '\t': return 0x2B;
+        case ' ':  return 0x2C;
+        case '-':  return 0x2D;
+        case '_':  *need_shift = YES; return 0x2D;
+        case '=':  return 0x2E;
+        case '+':  *need_shift = YES; return 0x2E;
+        case '[':  return 0x2F;
+        case ']':  return 0x30;
+        case ';':  return 0x33;
+        case ':':  *need_shift = YES; return 0x33;
+        case '\'': return 0x34;
+        case '"':  *need_shift = YES; return 0x34;
+        case ',':  return 0x36;
+        case '.':  return 0x37;
+        case '/':  return 0x38;
+        case '?':  *need_shift = YES; return 0x38;
+        case '!':  *need_shift = YES; return 0x1E;
+        case '@':  *need_shift = YES; return 0x1F;
+        case '#':  *need_shift = YES; return 0x20;
+        case '$':  *need_shift = YES; return 0x21;
+        case '%':  *need_shift = YES; return 0x22;
+        default:   return 0;
+    }
+}
+
+int sim_type(const char *udid, const char *text, char **err_out) {
+    @autoreleasepool {
+        if (!ensure_frameworks(err_out)) return -1;
+        if (!g_indigoKeyboard) {
+            if (err_out) *err_out = strdup("IndigoHIDMessageForKeyboardArbitrary not found");
+            return -1;
+        }
+        id device = find_device(udid, err_out);
+        if (!device) return -1;
+        id client = get_hid_client(udid, device, err_out);
+        if (!client) return -1;
+
+        for (size_t i = 0; text[i] != '\0'; i++) {
+            BOOL shift = NO;
+            uint32_t code = ascii_to_usb_hid(text[i], &shift);
+            if (code == 0) continue;
+            if (shift) {
+                void *sd = g_indigoKeyboard(0xE1, INDIGO_KEY_DOWN);
+                if (!send_hid_message_sync(client, sd, err_out)) return -1;
+            }
+            void *kd = g_indigoKeyboard(code, INDIGO_KEY_DOWN);
+            if (!send_hid_message_sync(client, kd, err_out)) return -1;
+            usleep(8000);
+            void *ku = g_indigoKeyboard(code, INDIGO_KEY_UP);
+            if (!send_hid_message_sync(client, ku, err_out)) return -1;
+            if (shift) {
+                void *su = g_indigoKeyboard(0xE1, INDIGO_KEY_UP);
+                if (!send_hid_message_sync(client, su, err_out)) return -1;
+            }
+            usleep(8000);
+        }
+        return 0;
+    }
+}
+
+char *sim_describe_ui_json(const char *udid, char **err_out) {
+    @autoreleasepool {
+        if (!ensure_frameworks(err_out)) return NULL;
+        id device = find_device(udid, err_out);
+        if (!device) return NULL;
+
+        Class translatorCls = objc_getClass("AXPTranslator");
+        if (!translatorCls) {
+            if (err_out) *err_out = strdup("AXPTranslator class not found");
+            return NULL;
+        }
+        id translator = nil;
+        if ([translatorCls respondsToSelector:sel_registerName("sharedmacOSInstance")]) {
+            translator = ((id (*)(id, SEL))objc_msgSend)((id)translatorCls, sel_registerName("sharedmacOSInstance"));
+        }
+        if (!translator) {
+            translator = ((id (*)(id, SEL))objc_msgSend)((id)translatorCls, sel_registerName("sharedInstance"));
+        }
+        if (!translator) {
+            if (err_out) *err_out = strdup("AXPTranslator instance nil");
+            return NULL;
+        }
+
+        NSString *token = nil;
+        if ([device respondsToSelector:sel_registerName("accessibilityPlatformTranslationToken")]) {
+            token = ((id (*)(id, SEL))objc_msgSend)(device, sel_registerName("accessibilityPlatformTranslationToken"));
+        }
+        if (!token) token = [NSString stringWithUTF8String:udid];
+
+        if (!g_axBridges) g_axBridges = [NSMutableDictionary dictionary];
+        BonsaiAXBridge *bridge = g_axBridges[token];
+        if (!bridge) {
+            bridge = [[BonsaiAXBridge alloc] init];
+            bridge.simDevice = device;
+            g_axBridges[token] = bridge;
+        }
+        if ([translator respondsToSelector:sel_registerName("registerBridgeTokenDelegate:requestResolvingBehavior:cachedTreeClientType:forToken:")]) {
+            ((void (*)(id, SEL, id, NSUInteger, NSUInteger, id))objc_msgSend)(
+                translator,
+                sel_registerName("registerBridgeTokenDelegate:requestResolvingBehavior:cachedTreeClientType:forToken:"),
+                bridge, 0, 0, token
+            );
+        } else if ([translator respondsToSelector:sel_registerName("setBridgeDelegate:")]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(translator, sel_registerName("setBridgeDelegate:"), bridge);
+        }
+
+        NSMutableArray *out = [NSMutableArray array];
+        SEL frontSel = sel_registerName("frontmostApplicationWithDisplayId:bridgeDelegateToken:");
+        if ([translator respondsToSelector:frontSel]) {
+            for (uint32_t disp = 0; disp <= 1 && out.count == 0; disp++) {
+                id frontmost = ((id (*)(id, SEL, uint32_t, id))objc_msgSend)(translator, frontSel, disp, token);
+                if (frontmost && [translator respondsToSelector:sel_registerName("macPlatformElementFromTranslation:")]) {
+                    id macElem = ((id (*)(id, SEL, id))objc_msgSend)(
+                        translator, sel_registerName("macPlatformElementFromTranslation:"), frontmost
+                    );
+                    if (macElem) {
+                        collect_ax_element(macElem, out, 0);
+                    }
+                }
+            }
+        }
+
+        NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
+        NSString *s = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+        return strdup(s ? s.UTF8String : "[]");
+    }
+}
+
+void sim_free_str(char *p) {
+    if (p) free(p);
+}
+
+void sim_sleep_ms(int32_t ms) {
+    if (ms > 0) usleep((useconds_t)ms * 1000);
+}
+
+// MARK: - Slice-friendly C ABI wrappers (zero-unsafe for Blood `[u8]` / `mut [u8]`)
+
+static char *dup_slice(const uint8_t *p, size_t n) {
+    char *s = (char *)malloc(n + 1);
+    if (!s) return NULL;
+    if (n > 0) memcpy(s, p, n);
+    s[n] = '\0';
+    return s;
+}
+
+int32_t sim_devices_buf(uint8_t *buf, size_t len) {
+    char *err = NULL;
+    char *json = sim_list_devices_json(&err);
+    if (err) free(err);
+    if (!json) return -1;
+    size_t n = strlen(json);
+    if (n > len) n = len;
+    if (n > 0) memcpy(buf, json, n);
+    free(json);
+    return (int32_t)n;
+}
+
+int32_t sim_tap_simple(const uint8_t *udid_p, size_t udid_n, double x, double y) {
+    char *udid = dup_slice(udid_p, udid_n);
+    if (!udid) return -1;
+    char *err = NULL;
+    int rc = sim_tap(udid, x, y, &err);
+    if (err) free(err);
+    free(udid);
+    return (int32_t)rc;
+}
+
+int32_t sim_swipe_simple(const uint8_t *udid_p, size_t udid_n, double x1, double y1, double x2, double y2, int32_t steps, int32_t dur_ms) {
+    char *udid = dup_slice(udid_p, udid_n);
+    if (!udid) return -1;
+    char *err = NULL;
+    int rc = sim_swipe(udid, x1, y1, x2, y2, steps, dur_ms, &err);
+    if (err) free(err);
+    free(udid);
+    return (int32_t)rc;
+}
+
+int32_t sim_button_simple(const uint8_t *udid_p, size_t udid_n, int32_t key_code) {
+    char *udid = dup_slice(udid_p, udid_n);
+    if (!udid) return -1;
+    char *err = NULL;
+    int rc = sim_button(udid, key_code, &err);
+    if (err) free(err);
+    free(udid);
+    return (int32_t)rc;
+}
+
+int32_t sim_type_simple(const uint8_t *udid_p, size_t udid_n, const uint8_t *text_p, size_t text_n) {
+    char *udid = dup_slice(udid_p, udid_n);
+    char *text = dup_slice(text_p, text_n);
+    if (!udid || !text) { free(udid); free(text); return -1; }
+    char *err = NULL;
+    int rc = sim_type(udid, text, &err);
+    if (err) free(err);
+    free(udid);
+    free(text);
+    return (int32_t)rc;
+}
+
+int32_t sim_describe_buf(const uint8_t *udid_p, size_t udid_n, uint8_t *buf, size_t len) {
+    char *udid = dup_slice(udid_p, udid_n);
+    if (!udid) return -1;
+    char *err = NULL;
+    char *json = sim_describe_ui_json(udid, &err);
+    if (err) free(err);
+    free(udid);
+    if (!json) return -1;
+    size_t n = strlen(json);
+    if (n > len) n = len;
+    if (n > 0) memcpy(buf, json, n);
+    free(json);
+    return (int32_t)n;
+}

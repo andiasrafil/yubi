@@ -1,0 +1,14 @@
+---
+- swipe:
+    start: "500,1200"
+    end: "500,400"
+    duration: 200
+- swipe:
+    start: "500,400"
+    end: "500,1200"
+    duration: 200
+- tapOn:
+    point: "500,800"
+- waitForAnimationToEnd
+- takeScreenshot: /tmp/yubi-android-smoke.png
+- pressKey: home

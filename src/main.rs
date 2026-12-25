@@ -1,0 +1,251 @@
+mod android;
+mod flow;
+mod ios;
+mod mcp;
+mod refs;
+
+use std::env;
+use std::fs;
+use std::process;
+
+fn flag_val(args: &[String], names: &[&str]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        if names.contains(&args[i].as_str()) {
+            return args.get(i + 1).cloned();
+        }
+        i += 1;
+    }
+    None
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("yubi error: {}", msg);
+    process::exit(1);
+}
+
+fn is_ios_udid(target: &str) -> bool {
+    target.len() == 36 && target.chars().filter(|&c| c == '-').count() == 4
+}
+
+fn detect_platform(target: &str, explicit: Option<&str>) -> &'static str {
+    if let Some(p) = explicit {
+        if p.eq_ignore_ascii_case("ios") { return "ios"; }
+        if p.eq_ignore_ascii_case("android") { return "android"; }
+    }
+    if is_ios_udid(target) { "ios" } else { "android" }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        println!("yubi 0.1.0 (指) — Zero-dependency native UI automation for iOS Simulator & Android Emulator");
+        println!("Auto-detects platform from --target (<iOS-UDID> or <Android-Serial>), or pass --platform ios|android.");
+        println!();
+        println!("Commands:");
+        println!("  devices                                                 List iOS Simulators & Android Emulators");
+        println!("  tap    -t <TARGET> -x <X> -y <Y>                        Inject native tap (IndigoHID / ADB TCP)");
+        println!("  swipe  -t <TARGET> --x1 .. --y1 .. --x2 .. --y2 ..      Inject native swipe");
+        println!("  type   -t <TARGET> --text <TEXT>                        Type text");
+        println!("  button -t <TARGET> <home|back|lock|siri|recents|enter>  Press hardware/nav button");
+        println!("  describe-ui -t <TARGET> [--interactive]                 Dump UI accessibility tree");
+        println!("  flow   -t <TARGET> <file.flow|file.yaml>                Run single E2E flow (.flow or Maestro .yaml)");
+        println!("  test   -t <TARGET> <dir|file> [--junit out.xml]         Run batch test suite (.flow / .yaml)");
+        println!("  serve  -t <TARGET>                                      Start resident daemon (iOS HID / Android sh)");
+        println!("  stop   -t <TARGET>                                      Stop resident daemon");
+        println!("  mcp                                                     Start native JSON-RPC 2.0 MCP stdio server");
+        return;
+    }
+
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    let plat_flag = flag_val(rest, &["--platform", "-p"]);
+
+    match sub {
+        "version" | "--version" | "-v" => println!("yubi 0.1.0"),
+        "mcp" => mcp::serve_stdio(),
+        "devices" => {
+            println!("=== iOS Simulators (CoreSimulator) ===");
+            match ios::list_devices_json() {
+                Ok(j) => println!("{}", j),
+                Err(e) => println!("(unavailable: {})", e),
+            }
+            println!("=== Android Devices (ADB TCP :5037) ===");
+            match android::list_devices() {
+                Ok(s) if !s.trim().is_empty() => print!("{}", s),
+                Ok(_) => println!("(no online devices)"),
+                Err(e) => println!("(unavailable: {})", e),
+            }
+        }
+        "serve" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let res = if detect_platform(&target, plat_flag.as_deref()) == "ios" {
+                ios::serve(&target)
+            } else {
+                android::serve(&target)
+            };
+            if let Err(e) = res { die(&e); }
+        }
+        "stop" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let res = if detect_platform(&target, plat_flag.as_deref()) == "ios" {
+                ios::stop_daemon(&target)
+            } else {
+                android::stop_daemon(&target)
+            };
+            match res {
+                Ok(m) => println!("{}", m),
+                Err(e) => die(&e),
+            }
+        }
+        "tap" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let ref_arg = rest.iter().find(|a| a.starts_with("@e")).cloned();
+            let id_arg = flag_val(rest, &["--id"]);
+            let label_arg = flag_val(rest, &["--label", "--text"]);
+            let (x, y) = if let Some(r) = ref_arg {
+                let cached = refs::load_refs(&target);
+                refs::find_by_ref(&cached, &r).unwrap_or_else(|| die(&format!("Ref '{}' not found in cache for {}", r, target)))
+            } else if let Some(id_q) = id_arg {
+                let mut cached = refs::load_refs(&target);
+                if refs::find_by_id(&cached, &id_q).is_none() && detect_platform(&target, plat_flag.as_deref()) == "android" {
+                    let _ = android::describe_ui(&target, false);
+                    cached = refs::load_refs(&target);
+                }
+                refs::find_by_id(&cached, &id_q).unwrap_or_else(|| die(&format!("Element id='{}' not found", id_q)))
+            } else if let Some(lbl_q) = label_arg {
+                let mut cached = refs::load_refs(&target);
+                if refs::find_by_label(&cached, &lbl_q).is_none() && detect_platform(&target, plat_flag.as_deref()) == "android" {
+                    let _ = android::describe_ui(&target, false);
+                    cached = refs::load_refs(&target);
+                }
+                refs::find_by_label(&cached, &lbl_q).unwrap_or_else(|| die(&format!("Element label='{}' not found", lbl_q)))
+            } else {
+                let x: f64 = flag_val(rest, &["-x", "--x"]).and_then(|s| s.parse().ok()).unwrap_or_else(|| die("Missing -x (or @eN / --id / --label)"));
+                let y: f64 = flag_val(rest, &["-y", "--y"]).and_then(|s| s.parse().ok()).unwrap_or_else(|| die("Missing -y"));
+                (x, y)
+            };
+            if rest.iter().any(|a| a == "--dry-run") {
+                println!("tap {} ({:.0}, {:.0})", target, x, y);
+                return;
+            }
+            let res = if detect_platform(&target, plat_flag.as_deref()) == "ios" {
+                ios::tap(&target, x, y)
+            } else {
+                android::tap(&target, x, y)
+            };
+            if let Err(e) = res { die(&e); }
+        }
+        "swipe" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let x1: f64 = flag_val(rest, &["--x1"]).and_then(|s| s.parse().ok()).unwrap_or_else(|| die("Missing --x1"));
+            let y1: f64 = flag_val(rest, &["--y1"]).and_then(|s| s.parse().ok()).unwrap_or_else(|| die("Missing --y1"));
+            let x2: f64 = flag_val(rest, &["--x2"]).and_then(|s| s.parse().ok()).unwrap_or_else(|| die("Missing --x2"));
+            let y2: f64 = flag_val(rest, &["--y2"]).and_then(|s| s.parse().ok()).unwrap_or_else(|| die("Missing --y2"));
+            let steps: i32 = flag_val(rest, &["--steps"]).and_then(|s| s.parse().ok()).unwrap_or(10);
+            let dur: i32 = flag_val(rest, &["--duration"]).and_then(|s| s.parse().ok()).unwrap_or(250);
+            let res = if detect_platform(&target, plat_flag.as_deref()) == "ios" {
+                ios::swipe(&target, x1, y1, x2, y2, steps, dur)
+            } else {
+                android::swipe(&target, x1, y1, x2, y2, dur)
+            };
+            if let Err(e) = res { die(&e); }
+        }
+        "type" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let text = flag_val(rest, &["--text"]).unwrap_or_else(|| die("Missing --text"));
+            let res = if detect_platform(&target, plat_flag.as_deref()) == "ios" {
+                ios::type_text(&target, &text)
+            } else {
+                android::type_text(&target, &text)
+            };
+            if let Err(e) = res { die(&e); }
+        }
+        "button" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let btn = rest.iter().find(|a| !a.starts_with('-') && *a != &target).map(|s| s.as_str()).unwrap_or("home");
+            let res = if detect_platform(&target, plat_flag.as_deref()) == "ios" {
+                ios::button(&target, btn)
+            } else {
+                android::button(&target, btn)
+            };
+            if let Err(e) = res { die(&e); }
+        }
+        "describe-ui" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let interactive = rest.iter().any(|a| a == "--interactive" || a == "-i");
+            if let Some(xml_path) = flag_val(rest, &["--from-xml"]) {
+                let xml = fs::read_to_string(&xml_path).unwrap_or_else(|e| die(&e.to_string()));
+                let elems = android::parse_xml_to_refs(&xml, interactive);
+                refs::save_refs(&target, &elems);
+                print!("{}", refs::format_refs(&elems));
+                return;
+            }
+            let res = if detect_platform(&target, plat_flag.as_deref()) == "ios" {
+                ios::describe_ui(&target)
+            } else {
+                android::describe_ui(&target, interactive)
+            };
+            match res {
+                Ok(out) => print!("{}", out),
+                Err(e) => die(&e),
+            }
+        }
+        "screenshot" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let out = flag_val(rest, &["--out", "-o"]).unwrap_or_else(|| "screenshot.png".to_string());
+            let plat = detect_platform(&target, plat_flag.as_deref());
+            match flow::take_screenshot_bytes(plat, &target, &out) {
+                Ok(b) => println!("Saved {} ({} bytes)", out, b.len()),
+                Err(e) => die(&e),
+            }
+        }
+        "open-url" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let url = rest.iter().find(|a| !a.starts_with('-') && *a != &target).unwrap_or_else(|| die("Missing URL"));
+            let plat = detect_platform(&target, plat_flag.as_deref());
+            if let Err(e) = flow::open_url(plat, &target, url) { die(&e); }
+        }
+        "wait-idle" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let timeout: u64 = flag_val(rest, &["--timeout"]).and_then(|s| s.parse().ok()).unwrap_or(10);
+            let interval: u64 = flag_val(rest, &["--interval"]).and_then(|s| s.parse().ok()).unwrap_or(300);
+            let plat = detect_platform(&target, plat_flag.as_deref());
+            match flow::wait_idle(plat, &target, timeout, interval) {
+                Ok(ms) => println!("Idle after {} ms", ms),
+                Err(e) => die(&e),
+            }
+        }
+        "wait-for" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let needle = rest.iter().find(|a| !a.starts_with('-') && *a != &target).unwrap_or_else(|| die("Missing text to wait for"));
+            let timeout: u64 = flag_val(rest, &["--timeout"]).and_then(|s| s.parse().ok()).unwrap_or(10);
+            let plat = detect_platform(&target, plat_flag.as_deref());
+            match flow::wait_for(plat, &target, needle, timeout) {
+                Ok(ms) => println!("Found '{}' after {} ms", needle, ms),
+                Err(e) => die(&e),
+            }
+        }
+        "flow" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let file = flag_val(rest, &["--file", "-f"])
+                .or_else(|| rest.iter().find(|a| !a.starts_with('-') && *a != &target).cloned())
+                .unwrap_or_else(|| die("Missing flow file"));
+            let plat = detect_platform(&target, plat_flag.as_deref());
+            if let Err(e) = flow::run_unified_flow(plat, &target, &file) { die(&e); }
+        }
+        "test" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let junit = flag_val(rest, &["--junit"]);
+            let dry_run = rest.iter().any(|a| a == "--dry-run");
+            let path = rest
+                .iter()
+                .find(|a| !a.starts_with('-') && *a != &target && junit.as_deref() != Some(a.as_str()))
+                .cloned()
+                .unwrap_or_else(|| die("Missing test file or directory"));
+            let plat = detect_platform(&target, plat_flag.as_deref());
+            if let Err(e) = flow::run_test_suite(plat, &target, &path, junit.as_deref(), dry_run) { die(&e); }
+        }
+        _ => die(&format!("Unknown subcommand: {}", sub)),
+    }
+}

@@ -1,0 +1,184 @@
+use crate::{android, flow, ios};
+use std::io::{self, BufRead, Write};
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn extract_str(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", key);
+    let pos = json.find(&needle)?;
+    let rest = &json[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let val = rest[colon + 1..].trim_start();
+    let stripped = val.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut esc = false;
+    for c in stripped.chars() {
+        if esc {
+            match c {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                o => out.push(o),
+            }
+            esc = false;
+        } else if c == '\\' {
+            esc = true;
+        } else if c == '"' {
+            return Some(out);
+        } else {
+            out.push(c);
+        }
+    }
+    None
+}
+
+fn extract_num(json: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{}\"", key);
+    let pos = json.find(&needle)?;
+    let rest = &json[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let val = rest[colon + 1..].trim_start();
+    let num: String = val.chars().take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '.').collect();
+    num.parse::<f64>().ok()
+}
+
+fn extract_id(json: &str) -> String {
+    if let Some(s) = extract_str(json, "id") {
+        return format!("\"{}\"", json_escape(&s));
+    }
+    if let Some(n) = extract_num(json, "id") {
+        return format!("{}", n as i64);
+    }
+    "null".to_string()
+}
+
+fn is_ios(target: &str) -> bool {
+    target.len() == 36 && target.chars().filter(|&c| c == '-').count() == 4
+}
+
+fn tools_schema() -> &'static str {
+    r#"{"tools":[
+{"name":"yubi_devices","description":"List connected iOS Simulators and Android Emulators","inputSchema":{"type":"object","properties":{}}},
+{"name":"yubi_tap","description":"Tap on iOS Simulator or Android Emulator","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"}},"required":["target","x","y"]}},
+{"name":"yubi_swipe","description":"Swipe on iOS Simulator or Android Emulator","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"x1":{"type":"number"},"y1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"duration":{"type":"number"}},"required":["target","x1","y1","x2","y2"]}},
+{"name":"yubi_type","description":"Type text on iOS Simulator or Android Emulator","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"}},"required":["target","text"]}},
+{"name":"yubi_button","description":"Press hardware/nav button (home, back, lock, recents, enter)","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"button":{"type":"string"}},"required":["target","button"]}},
+{"name":"yubi_describe_ui","description":"Capture UI accessibility tree with @e1 refs","inputSchema":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}},
+{"name":"yubi_wait_idle","description":"Wait until screen pixels stabilize","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"timeout":{"type":"number"}},"required":["target"]}},
+{"name":"yubi_open_url","description":"Open deep link URL on target","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"url":{"type":"string"}},"required":["target","url"]}}
+]}"#
+}
+
+fn handle_tool_call(req: &str) -> Result<String, String> {
+    let name = extract_str(req, "name").ok_or_else(|| "missing tool name".to_string())?;
+    let target = extract_str(req, "target").unwrap_or_default();
+    let plat = if is_ios(&target) { "ios" } else { "android" };
+
+    match name.as_str() {
+        "yubi_devices" => {
+            let ios_d = ios::list_devices_json().unwrap_or_else(|e| e);
+            let and_d = android::list_devices().unwrap_or_else(|e| e);
+            Ok(format!("iOS: {}\nAndroid:\n{}", ios_d, and_d))
+        }
+        "yubi_tap" => {
+            let x = extract_num(req, "x").ok_or("missing x")?;
+            let y = extract_num(req, "y").ok_or("missing y")?;
+            if plat == "ios" { ios::tap(&target, x, y)?; } else { android::tap(&target, x, y)?; }
+            Ok(format!("Tapped ({}, {}) on {}", x, y, target))
+        }
+        "yubi_swipe" => {
+            let x1 = extract_num(req, "x1").ok_or("missing x1")?;
+            let y1 = extract_num(req, "y1").ok_or("missing y1")?;
+            let x2 = extract_num(req, "x2").ok_or("missing x2")?;
+            let y2 = extract_num(req, "y2").ok_or("missing y2")?;
+            let dur = extract_num(req, "duration").unwrap_or(250.0) as i32;
+            if plat == "ios" { ios::swipe(&target, x1, y1, x2, y2, 10, dur)?; }
+            else { android::swipe(&target, x1, y1, x2, y2, dur)?; }
+            Ok("Swiped".to_string())
+        }
+        "yubi_type" => {
+            let txt = extract_str(req, "text").ok_or("missing text")?;
+            if plat == "ios" { ios::type_text(&target, &txt)?; } else { android::type_text(&target, &txt)?; }
+            Ok(format!("Typed '{}'", txt))
+        }
+        "yubi_button" => {
+            let btn = extract_str(req, "button").unwrap_or_else(|| "home".to_string());
+            if plat == "ios" { ios::button(&target, &btn)?; } else { android::button(&target, &btn)?; }
+            Ok(format!("Pressed {}", btn))
+        }
+        "yubi_describe_ui" => {
+            if plat == "ios" { ios::describe_ui(&target) } else { android::describe_ui(&target, true) }
+        }
+        "yubi_wait_idle" => {
+            let secs = extract_num(req, "timeout").unwrap_or(10.0) as u64;
+            let ms = flow::wait_idle(plat, &target, secs, 300)?;
+            Ok(format!("Screen idle after {} ms", ms))
+        }
+        "yubi_open_url" => {
+            let url = extract_str(req, "url").ok_or("missing url")?;
+            flow::open_url(plat, &target, &url)?;
+            Ok(format!("Opened {}", url))
+        }
+        _ => Err(format!("Unknown tool '{}'", name)),
+    }
+}
+
+pub fn serve_stdio() {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(raw) = line else { break };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() { continue; }
+
+        let method = extract_str(trimmed, "method").unwrap_or_default();
+        let id = extract_id(trimmed);
+
+        let resp = match method.as_str() {
+            "initialize" => format!(
+                r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"yubi","version":"0.1.0"}}}}}}"#,
+                id
+            ),
+            "notifications/initialized" => continue,
+            "tools/list" => format!(
+                r#"{{"jsonrpc":"2.0","id":{},"result":{}}}"#,
+                id,
+                tools_schema().replace('\n', "")
+            ),
+            "tools/call" => match handle_tool_call(trimmed) {
+                Ok(text) => format!(
+                    r#"{{"jsonrpc":"2.0","id":{},"result":{{"content":[{{"type":"text","text":"{}"}}]}}}}"#,
+                    id,
+                    json_escape(&text)
+                ),
+                Err(e) => format!(
+                    r#"{{"jsonrpc":"2.0","id":{},"result":{{"isError":true,"content":[{{"type":"text","text":"{}"}}]}}}}"#,
+                    id,
+                    json_escape(&e)
+                ),
+            },
+            _ => format!(
+                r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32601,"message":"Method not found"}}}}"#,
+                id
+            ),
+        };
+        let _ = writeln!(stdout, "{}", resp);
+        let _ = stdout.flush();
+    }
+}
