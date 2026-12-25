@@ -24,7 +24,7 @@ One **`543 KB`** single binary built in pure Rust + a tiny Objective-C bridge (`
 | **25-step rich E2E flow** *(pure action)* | `31.84 s` (XCTest) | **`2.74 s`** | **11.6x** |
 | **`devices` (iOS + Android)** | `333.5 ms` (`xcrun simctl`) | **`251.6 ms`** | **1.33x** |
 
-### 2. Live Android Emulator (`livewell_test` AVD, headless `-read-only`)
+### 2. Live Android Emulator (ARM64 AVD, headless `-read-only`)
 
 | Operation | Baseline (`adb`) | `yubi` | Speedup |
 |---|---:|---:|---:|
