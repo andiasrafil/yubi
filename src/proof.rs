@@ -12,9 +12,34 @@ extern "C" {
         elements_tsv: *const c_char,
         screen_w_pts: c_double,
         screen_h_pts: c_double,
+        unit_div: c_double,
+        unit_label: *const c_char,
         err_out: *mut *mut c_char,
     ) -> c_int;
     fn sim_free_str(p: *mut c_char);
+}
+
+fn detect_android_density(target: &str) -> f64 {
+    let adb = if let Ok(home) = std::env::var("HOME") {
+        let p = format!("{}/Library/Android/sdk/platform-tools/adb", home);
+        if std::path::Path::new(&p).exists() { p } else { "adb".into() }
+    } else {
+        "adb".into()
+    };
+    if let Ok(out) = std::process::Command::new(adb)
+        .args(["-s", target, "shell", "wm", "density"])
+        .output()
+    {
+        let txt = String::from_utf8_lossy(&out.stdout);
+        for line in txt.lines().rev() {
+            if let Some(num) = line.split(':').last().and_then(|s| s.trim().parse::<f64>().ok()) {
+                if num >= 120.0 && num <= 960.0 {
+                    return num / 160.0;
+                }
+            }
+        }
+    }
+    2.625
 }
 
 fn safe_name(s: &str) -> String {
@@ -74,9 +99,14 @@ pub fn generate_proof(
     };
     let elems = refs::load_refs(target);
 
-    // 3. Serialize elements TSV for native CoreGraphics redline renderer
+    // 3. Serialize meaningful elements TSV (skip noisy empty wrapper containers)
     let mut tsv = String::new();
     for e in &elems {
+        let is_empty_wrapper = e.label.is_empty()
+            && (e.id.contains("container") || e.id.contains("recycler") || e.id.contains("frame") || e.id.is_empty());
+        if is_empty_wrapper {
+            continue;
+        }
         tsv.push_str(&format!(
             "{}\t{}\t{}\t{}\t{},{},{},{}\n",
             e.ref_id,
@@ -88,7 +118,12 @@ pub fn generate_proof(
     }
 
     let (pts_w, pts_h) = detect_screen_pts(platform, target);
-    let drawn = render_png(&raw_png, &dst_png, &tsv, pts_w, pts_h)?;
+    let (unit_div, unit_lbl) = if platform == "ios" {
+        (1.0, "pt")
+    } else {
+        (detect_android_density(target), "dp")
+    };
+    let drawn = render_png(&raw_png, &dst_png, &tsv, pts_w, pts_h, unit_div, unit_lbl)?;
 
     let mut summary = format!(
         "Proof PNG: {} ({} elements annotated, {} ms)\nRaw screenshot: {}",
@@ -109,12 +144,13 @@ pub fn generate_proof(
 }
 
 #[cfg(target_os = "macos")]
-fn render_png(src: &str, dst: &str, tsv: &str, w: f64, h: f64) -> Result<i32, String> {
+fn render_png(src: &str, dst: &str, tsv: &str, w: f64, h: f64, unit_div: f64, unit_lbl: &str) -> Result<i32, String> {
     let cs = CString::new(src).map_err(|_| "bad src path")?;
     let cd = CString::new(dst).map_err(|_| "bad dst path")?;
     let ct = CString::new(tsv).map_err(|_| "bad tsv")?;
+    let cu = CString::new(unit_lbl).map_err(|_| "bad unit")?;
     let mut err: *mut c_char = std::ptr::null_mut();
-    let rc = unsafe { yubi_render_proof_png(cs.as_ptr(), cd.as_ptr(), ct.as_ptr(), w, h, &mut err) };
+    let rc = unsafe { yubi_render_proof_png(cs.as_ptr(), cd.as_ptr(), ct.as_ptr(), w, h, unit_div, cu.as_ptr(), &mut err) };
     if rc < 0 {
         let msg = if !err.is_null() {
             let s = unsafe { CStr::from_ptr(err).to_string_lossy().into_owned() };
@@ -129,7 +165,7 @@ fn render_png(src: &str, dst: &str, tsv: &str, w: f64, h: f64) -> Result<i32, St
 }
 
 #[cfg(not(target_os = "macos"))]
-fn render_png(src: &str, dst: &str, _tsv: &str, _w: f64, _h: f64) -> Result<i32, String> {
+fn render_png(src: &str, dst: &str, _tsv: &str, _w: f64, _h: f64, _unit_div: f64, _unit_lbl: &str) -> Result<i32, String> {
     fs::copy(src, dst).map_err(|e| e.to_string())?;
     Ok(0)
 }

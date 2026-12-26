@@ -630,20 +630,35 @@ int32_t sim_describe_buf(const uint8_t *udid_p, size_t udid_n, uint8_t *buf, siz
 
 // MARK: - Native CoreGraphics Redline Proof Renderer (yubi proof)
 
-static NSString *sample_hex_at(NSBitmapImageRep *rep, NSInteger px, NSInteger py) {
+static NSString *sample_median_hex(NSBitmapImageRep *rep, CGRect rPx) {
     NSInteger w = rep.pixelsWide;
     NSInteger h = rep.pixelsHigh;
     if (w <= 0 || h <= 0) return @"#000000";
-    if (px < 0) px = 0;
-    if (py < 0) py = 0;
-    if (px >= w) px = w - 1;
-    if (py >= h) py = h - 1;
-    NSColor *c = [[rep colorAtX:px y:py] colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
-    if (!c) return @"#000000";
-    int r = (int)round(c.redComponent * 255.0);
-    int g = (int)round(c.greenComponent * 255.0);
-    int b = (int)round(c.blueComponent * 255.0);
-    return [NSString stringWithFormat:@"#%02X%02X%02X", r, g, b];
+    double pts[5][2] = {
+        { rPx.origin.x + rPx.size.width * 0.12, rPx.origin.y + rPx.size.height * 0.50 },
+        { rPx.origin.x + rPx.size.width * 0.88, rPx.origin.y + rPx.size.height * 0.50 },
+        { rPx.origin.x + rPx.size.width * 0.50, rPx.origin.y + rPx.size.height * 0.14 },
+        { rPx.origin.x + rPx.size.width * 0.50, rPx.origin.y + rPx.size.height * 0.86 },
+        { rPx.origin.x + rPx.size.width * 0.20, rPx.origin.y + rPx.size.height * 0.20 },
+    };
+    int rs[5], gs[5], bs[5];
+    for (int i = 0; i < 5; i++) {
+        NSInteger px = (NSInteger)fmax(0, fmin(w - 1, pts[i][0]));
+        NSInteger py = (NSInteger)fmax(0, fmin(h - 1, pts[i][1]));
+        NSColor *c = [[rep colorAtX:px y:py] colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+        rs[i] = c ? (int)round(c.redComponent * 255.0) : 0;
+        gs[i] = c ? (int)round(c.greenComponent * 255.0) : 0;
+        bs[i] = c ? (int)round(c.blueComponent * 255.0) : 0;
+    }
+    // Simple bubble sort for 5 elements to get exact median
+    for (int i = 0; i < 5; i++) {
+        for (int j = i + 1; j < 5; j++) {
+            if (rs[j] < rs[i]) { int t = rs[i]; rs[i] = rs[j]; rs[j] = t; }
+            if (gs[j] < gs[i]) { int t = gs[i]; gs[i] = gs[j]; gs[j] = t; }
+            if (bs[j] < bs[i]) { int t = bs[i]; bs[i] = bs[j]; bs[j] = t; }
+        }
+    }
+    return [NSString stringWithFormat:@"#%02X%02X%02X", rs[2], gs[2], bs[2]];
 }
 
 static void draw_badge(NSString *text, CGPoint pt, NSColor *bg, NSColor *fg, CGFloat fontSize) {
@@ -665,11 +680,16 @@ int yubi_render_proof_png(
     const char *elements_tsv,
     double screen_w_pts,
     double screen_h_pts,
+    double unit_div,
+    const char *unit_label,
     char **err_out
 ) {
     @autoreleasepool {
         NSString *srcPath = [NSString stringWithUTF8String:src_png];
         NSString *dstPath = [NSString stringWithUTF8String:dst_png];
+        NSString *unit = [NSString stringWithUTF8String:(unit_label && unit_label[0]) ? unit_label : "pt"];
+        double div = (unit_div > 0.1) ? unit_div : 1.0;
+
         NSData *srcData = [NSData dataWithContentsOfFile:srcPath];
         if (!srcData) {
             if (err_out) *err_out = strdup("Cannot read source PNG");
@@ -683,11 +703,12 @@ int yubi_render_proof_png(
 
         NSInteger pxW = srcRep.pixelsWide;
         NSInteger pxH = srcRep.pixelsHigh;
-        double ptsW = (screen_w_pts > 10.0) ? screen_w_pts : (double)pxW;
-        double ptsH = (screen_h_pts > 10.0) ? screen_h_pts : (double)pxH;
-        double scaleX = (double)pxW / ptsW;
-        double scaleY = (double)pxH / ptsH;
-        CGFloat uiScale = (CGFloat)fmax(1.0, scaleX);
+        double rawW = (screen_w_pts > 10.0) ? screen_w_pts : (double)pxW;
+        double rawH = (screen_h_pts > 10.0) ? screen_h_pts : (double)pxH;
+        double scaleX = (double)pxW / rawW;
+        double scaleY = (double)pxH / rawH;
+        // Visual stroke/font scale relative to ~390-412 logical width
+        CGFloat uiScale = (CGFloat)fmax(1.0, (double)pxW / 400.0);
 
         NSBitmapImageRep *outRep = [[NSBitmapImageRep alloc]
             initWithBitmapDataPlanes:NULL
@@ -708,12 +729,9 @@ int yubi_render_proof_png(
         NSGraphicsContext *baseCtx = [NSGraphicsContext graphicsContextWithBitmapImageRep:outRep];
         [NSGraphicsContext saveGraphicsState];
         [NSGraphicsContext setCurrentContext:baseCtx];
-
-        // Draw base screenshot in standard bottom-left AppKit coordinates
         [srcRep drawInRect:NSMakeRect(0, 0, pxW, pxH)];
         [NSGraphicsContext restoreGraphicsState];
 
-        // Switch to a properly flipped NSGraphicsContext so top-left coords AND text render right-side-up
         CGContextRef cg = baseCtx.CGContext;
         CGContextSaveGState(cg);
         CGContextTranslateCTM(cg, 0, (CGFloat)pxH);
@@ -722,16 +740,14 @@ int yubi_render_proof_png(
         [NSGraphicsContext saveGraphicsState];
         [NSGraphicsContext setCurrentContext:ctx];
 
-        // Parse TSV elements: ref_id \t role \t id \t label \t x1,y1,x2,y2
         NSString *tsv = [NSString stringWithUTF8String:elements_tsv ?: ""];
         NSArray<NSString *> *lines = [tsv componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
 
-        NSColor *redline = [NSColor colorWithSRGBRed:0.88 green:0.11 blue:0.28 alpha:0.95];
-        NSColor *redFill = [NSColor colorWithSRGBRed:0.88 green:0.11 blue:0.28 alpha:0.08];
-        NSColor *gapColor = [NSColor colorWithSRGBRed:0.06 green:0.72 blue:0.50 alpha:0.95];
-        NSColor *badgeBg = [NSColor colorWithSRGBRed:0.08 green:0.10 blue:0.09 alpha:0.88];
+        NSColor *redline = [NSColor colorWithSRGBRed:0.88 green:0.11 blue:0.28 alpha:0.92];
+        NSColor *gapColor = [NSColor colorWithSRGBRed:0.05 green:0.65 blue:0.45 alpha:0.95];
+        NSColor *badgeBg = [NSColor colorWithSRGBRed:0.07 green:0.09 blue:0.08 alpha:0.86];
 
-        NSMutableArray<NSValue *> *rectsPt = [NSMutableArray array];
+        NSMutableArray<NSValue *> *rectsLog = [NSMutableArray array];
         NSInteger drawn = 0;
 
         for (NSString *line in lines) {
@@ -744,76 +760,81 @@ int yubi_render_proof_png(
             double y1 = [b[1] doubleValue];
             double x2 = [b[2] doubleValue];
             double y2 = [b[3] doubleValue];
-            double wPt = x2 - x1;
-            double hPt = y2 - y1;
-            if (wPt <= 2 || hPt <= 2) continue;
-            // Skip full-screen container boxes so individual components stay legible
-            if (wPt >= ptsW * 0.96 && hPt >= ptsH * 0.85) continue;
+            double wRaw = x2 - x1;
+            double hRaw = y2 - y1;
+            if (wRaw <= 2 || hRaw <= 2) continue;
+            if (wRaw >= rawW * 0.96 && hRaw >= rawH * 0.80) continue;
 
-            CGRect rPx = CGRectMake(x1 * scaleX, y1 * scaleY, wPt * scaleX, hPt * scaleY);
-            [rectsPt addObject:[NSValue valueWithRect:NSMakeRect(x1, y1, wPt, hPt)]];
+            double xLog = x1 / div;
+            double yLog = y1 / div;
+            double wLog = wRaw / div;
+            double hLog = hRaw / div;
 
-            // Sample real background hex slightly inside top-left of element
-            NSInteger sx = (NSInteger)((x1 + fmin(6.0, wPt * 0.15)) * scaleX);
-            NSInteger sy = (NSInteger)((y1 + fmin(6.0, hPt * 0.25)) * scaleY);
-            NSString *hex = sample_hex_at(srcRep, sx, sy);
+            CGRect rPx = CGRectMake(x1 * scaleX, y1 * scaleY, wRaw * scaleX, hRaw * scaleY);
+            [rectsLog addObject:[NSValue valueWithRect:NSMakeRect(xLog, yLog, wLog, hLog)]];
 
-            // Bounding box
+            // Outline-only bounding box (0% fill so original UI colors stay 100% accurate!)
             NSBezierPath *box = [NSBezierPath bezierPathWithRect:rPx];
-            [redFill setFill];
-            [box fill];
-            [box setLineWidth:1.5 * uiScale];
+            [box setLineWidth:1.25 * uiScale];
             [redline setStroke];
             [box stroke];
 
-            // Left margin guide if inset from screen edge
-            if (x1 >= 6.0 && x1 <= 64.0) {
+            // Left edge margin guide (logical dp/pt between 4 and 48)
+            if (xLog >= 4.0 && xLog <= 48.0) {
                 NSBezierPath *mLine = [NSBezierPath bezierPath];
                 CGFloat midY = rPx.origin.y + rPx.size.height * 0.5;
                 [mLine moveToPoint:CGPointMake(0, midY)];
                 [mLine lineToPoint:CGPointMake(rPx.origin.x, midY)];
                 CGFloat dash[2] = { 3.0 * uiScale, 2.0 * uiScale };
                 [mLine setLineDash:dash count:2 phase:0];
-                [mLine setLineWidth:1.2 * uiScale];
+                [mLine setLineWidth:1.1 * uiScale];
                 [gapColor setStroke];
                 [mLine stroke];
-                draw_badge([NSString stringWithFormat:@"%.0f", x1],
-                           CGPointMake(2 * uiScale, midY - 7 * uiScale),
-                           gapColor, [NSColor whiteColor], 8.0 * uiScale);
+                draw_badge([NSString stringWithFormat:@"%.0f%@", xLog, unit],
+                           CGPointMake(2 * uiScale, midY - 6 * uiScale),
+                           gapColor, [NSColor whiteColor], 7.5 * uiScale);
             }
 
-            // Dimension + sampled hex pill badge
-            NSString *tag = [NSString stringWithFormat:@"%@ %.0f×%.0f %@", cols[0], wPt, hPt, hex];
-            CGFloat badgeY = rPx.origin.y - 16.0 * uiScale;
+            // Show sampled median #HEX only for interactive/surface elements (not plain transparent text)
+            NSString *role = cols[1];
+            BOOL showHex = [role isEqualToString:@"button"] || [role isEqualToString:@"input"] || (wLog >= 120.0 && hLog >= 40.0);
+            NSString *tag = showHex
+                ? [NSString stringWithFormat:@"%@ %.0f×%.0f%@ %@", cols[0], wLog, hLog, unit, sample_median_hex(srcRep, rPx)]
+                : [NSString stringWithFormat:@"%@ %.0f×%.0f%@", cols[0], wLog, hLog, unit];
+
+            CGFloat badgeY = rPx.origin.y - 14.0 * uiScale;
             if (badgeY < 4.0 * uiScale) badgeY = rPx.origin.y + 3.0 * uiScale;
-            draw_badge(tag, CGPointMake(rPx.origin.x, badgeY), badgeBg, [NSColor whiteColor], 9.0 * uiScale);
+            draw_badge(tag, CGPointMake(rPx.origin.x, badgeY), badgeBg, [NSColor whiteColor], 8.0 * uiScale);
             drawn++;
         }
 
-        // Draw vertical gap callouts between consecutive non-overlapping stacked elements
-        for (NSUInteger i = 1; i < rectsPt.count; i++) {
-            NSRect prev = [rectsPt[i - 1] rectValue];
-            NSRect curr = [rectsPt[i] rectValue];
+        // Accurate sibling-only vertical gap callouts (must overlap horizontally & have comparable width)
+        for (NSUInteger i = 1; i < rectsLog.count; i++) {
+            NSRect prev = [rectsLog[i - 1] rectValue];
+            NSRect curr = [rectsLog[i] rectValue];
+            double overlapX = fmin(prev.origin.x + prev.size.width, curr.origin.x + curr.size.width)
+                            - fmax(prev.origin.x, curr.origin.x);
+            double minW = fmin(prev.size.width, curr.size.width);
             double gap = curr.origin.y - (prev.origin.y + prev.size.height);
-            if (gap >= 4.0 && gap <= 80.0) {
-                CGFloat gx = (CGFloat)((curr.origin.x + curr.size.width * 0.5) * scaleX);
-                CGFloat gy1 = (CGFloat)((prev.origin.y + prev.size.height) * scaleY);
-                CGFloat gy2 = (CGFloat)(curr.origin.y * scaleY);
+            if (overlapX > minW * 0.5 && gap >= 4.0 && gap <= 64.0) {
+                CGFloat gx = (CGFloat)((curr.origin.x + curr.size.width * 0.5) * div * scaleX);
+                CGFloat gy1 = (CGFloat)((prev.origin.y + prev.size.height) * div * scaleY);
+                CGFloat gy2 = (CGFloat)(curr.origin.y * div * scaleY);
                 NSBezierPath *gLine = [NSBezierPath bezierPath];
                 [gLine moveToPoint:CGPointMake(gx, gy1)];
                 [gLine lineToPoint:CGPointMake(gx, gy2)];
-                [gLine setLineWidth:1.6 * uiScale];
+                [gLine setLineWidth:1.4 * uiScale];
                 [gapColor setStroke];
                 [gLine stroke];
-                draw_badge([NSString stringWithFormat:@"gap %.0fpt", gap],
-                           CGPointMake(gx + 4 * uiScale, (gy1 + gy2) * 0.5 - 7 * uiScale),
-                           gapColor, [NSColor whiteColor], 8.5 * uiScale);
+                draw_badge([NSString stringWithFormat:@"%.0f%@", gap, unit],
+                           CGPointMake(gx + 4 * uiScale, (gy1 + gy2) * 0.5 - 6 * uiScale),
+                           gapColor, [NSColor whiteColor], 8.0 * uiScale);
             }
         }
 
-        // Top watermark pill
-        NSString *hdr = [NSString stringWithFormat:@"yubi proof · %.0f×%.0fpt · %ld elems", ptsW, ptsH, (long)drawn];
-        draw_badge(hdr, CGPointMake(10 * uiScale, 8 * uiScale), redline, [NSColor whiteColor], 10.0 * uiScale);
+        // Top watermark pill in exact logical dp/pt
+        NSString *hdr = [NSString stringWithFormat:@"yubi proof · %.0f×%.0f%@ · %ld elems", rawW / div, rawH / div, unit, (long)drawn];
+        draw_badge(hdr, CGPointMake(10 * uiScale, 8 * uiScale), redline, [NSColor whiteColor], 9.5 * uiScale);
 
         [NSGraphicsContext restoreGraphicsState];
         CGContextRestoreGState(cg);
