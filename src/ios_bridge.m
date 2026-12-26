@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -464,6 +465,146 @@ int sim_type(const char *udid, const char *text, char **err_out) {
     }
 }
 
+static NSString *ax_copy_string(AXUIElementRef el, CFStringRef attr) {
+    CFTypeRef val = NULL;
+    if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || !val) return @"";
+    NSString *res = @"";
+    if (CFGetTypeID(val) == CFStringGetTypeID()) {
+        res = [(__bridge NSString *)val copy];
+    }
+    CFRelease(val);
+    return res;
+}
+
+static BOOL ax_copy_rect(AXUIElementRef el, CGRect *outRect) {
+    CFTypeRef posRef = NULL, szRef = NULL;
+    if (AXUIElementCopyAttributeValue(el, kAXPositionAttribute, &posRef) != kAXErrorSuccess || !posRef) return NO;
+    if (AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &szRef) != kAXErrorSuccess || !szRef) {
+        CFRelease(posRef);
+        return NO;
+    }
+    CGPoint pt = CGPointZero;
+    CGSize sz = CGSizeZero;
+    BOOL ok1 = AXValueGetValue((AXValueRef)posRef, kAXValueCGPointType, &pt);
+    BOOL ok2 = AXValueGetValue((AXValueRef)szRef, kAXValueCGSizeType, &sz);
+    CFRelease(posRef);
+    CFRelease(szRef);
+    if (!ok1 || !ok2) return NO;
+    *outRect = CGRectMake(pt.x, pt.y, sz.width, sz.height);
+    return YES;
+}
+
+static void walk_axui_tree(AXUIElementRef el, CGRect vpRect, CGSize pts, NSMutableArray *out, int depth) {
+    if (!el || depth > 18 || out.count > 600) return;
+
+    NSString *role = ax_copy_string(el, kAXRoleAttribute);
+    NSString *title = ax_copy_string(el, kAXTitleAttribute);
+    NSString *desc = ax_copy_string(el, kAXDescriptionAttribute);
+    NSString *ident = ax_copy_string(el, CFSTR("AXIdentifier"));
+    NSString *label = desc.length > 0 ? desc : title;
+
+    CGRect r = CGRectZero;
+    if (ax_copy_rect(el, &r) && r.size.width > 2 && r.size.height > 2 && vpRect.size.width > 50 && vpRect.size.height > 50) {
+        // Keep elements inside the simulator viewport that carry a label or identifier
+        BOOL inside = (r.origin.x >= vpRect.origin.x - 4 &&
+                       r.origin.y >= vpRect.origin.y - 4 &&
+                       r.origin.x + r.size.width <= vpRect.origin.x + vpRect.size.width + 4 &&
+                       r.origin.y + r.size.height <= vpRect.origin.y + vpRect.size.height + 4);
+        BOOL isChrome = [role isEqualToString:@"AXWindow"] || [role isEqualToString:@"AXToolbar"] || [role isEqualToString:@"AXMenuBar"];
+        if (inside && !isChrome && (label.length > 0 || ident.length > 0)) {
+            double sx = pts.width / vpRect.size.width;
+            double sy = pts.height / vpRect.size.height;
+            int x = (int)round((r.origin.x - vpRect.origin.x) * sx);
+            int y = (int)round((r.origin.y - vpRect.origin.y) * sy);
+            int w = (int)round(r.size.width * sx);
+            int h = (int)round(r.size.height * sy);
+            if (w > 2 && h > 2) {
+                [out addObject:@{
+                    @"role": role ?: @"",
+                    @"identifier": ident ?: @"",
+                    @"label": label ?: @"",
+                    @"value": @"",
+                    @"enabled": @(YES),
+                    @"frame": @{ @"x": @(x), @"y": @(y), @"width": @(w), @"height": @(h) }
+                }];
+            }
+        }
+    }
+
+    CFTypeRef kidsRef = NULL;
+    if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &kidsRef) == kAXErrorSuccess && kidsRef) {
+        if (CFGetTypeID(kidsRef) == CFArrayGetTypeID()) {
+            NSArray *kids = (__bridge NSArray *)kidsRef;
+            for (id child in kids) {
+                walk_axui_tree((__bridge AXUIElementRef)child, vpRect, pts, out, depth + 1);
+            }
+        }
+        CFRelease(kidsRef);
+    }
+}
+
+static void scan_ax_viewport(AXUIElementRef node, double targetRatio, CGRect *bestVp, double *bestDiff, int d) {
+    if (d > 5) return;
+    NSString *role = ax_copy_string(node, kAXRoleAttribute);
+    CGRect r = CGRectZero;
+    if ([role isEqualToString:@"AXGroup"] && ax_copy_rect(node, &r) && r.size.width > 120 && r.size.height > 200) {
+        double ratio = r.size.width / r.size.height;
+        double diff = fabs(ratio - targetRatio);
+        if (diff < *bestDiff) {
+            *bestDiff = diff;
+            *bestVp = r;
+        }
+    }
+    CFTypeRef kidsRef = NULL;
+    if (AXUIElementCopyAttributeValue(node, kAXChildrenAttribute, &kidsRef) == kAXErrorSuccess && kidsRef) {
+        if (CFGetTypeID(kidsRef) == CFArrayGetTypeID()) {
+            for (id c in (__bridge NSArray *)kidsRef) {
+                scan_ax_viewport((__bridge AXUIElementRef)c, targetRatio, bestVp, bestDiff, d + 1);
+            }
+        }
+        CFRelease(kidsRef);
+    }
+}
+
+static void find_sim_viewport_and_walk(AXUIElementRef win, CGSize pts, NSMutableArray *out) {
+    CGRect winRect = CGRectZero;
+    if (!ax_copy_rect(win, &winRect) || winRect.size.width < 100 || winRect.size.height < 100) return;
+
+    CGRect bestVp = CGRectMake(winRect.origin.x, winRect.origin.y + 28, winRect.size.width, winRect.size.height - 28);
+    double targetRatio = pts.width / fmax(pts.height, 1.0);
+    double bestDiff = 99.0;
+    scan_ax_viewport(win, targetRatio, &bestVp, &bestDiff, 0);
+    walk_axui_tree(win, bestVp, pts, out, 0);
+}
+
+static void collect_axui_from_simulator(NSString *devName, CGSize pts, NSMutableArray *out) {
+    if (!AXIsProcessTrusted()) return;
+    NSArray<NSString *> *bundleIds = @[ @"com.apple.iphonesimulator", @"com.apple.dt.Devices" ];
+    for (NSString *bid in bundleIds) {
+        NSArray<NSRunningApplication *> *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:bid];
+        for (NSRunningApplication *app in apps) {
+            AXUIElementRef appEl = AXUIElementCreateApplication(app.processIdentifier);
+            CFTypeRef winsRef = NULL;
+            if (AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
+                if (CFGetTypeID(winsRef) == CFArrayGetTypeID()) {
+                    NSArray *wins = (__bridge NSArray *)winsRef;
+                    for (id w in wins) {
+                        AXUIElementRef winEl = (__bridge AXUIElementRef)w;
+                        NSString *wTitle = ax_copy_string(winEl, kAXTitleAttribute);
+                        if (devName.length == 0 || [wTitle localizedCaseInsensitiveContainsString:devName] || wins.count == 1) {
+                            find_sim_viewport_and_walk(winEl, pts, out);
+                            if (out.count > 0) break;
+                        }
+                    }
+                }
+                CFRelease(winsRef);
+            }
+            CFRelease(appEl);
+            if (out.count > 0) return;
+        }
+    }
+}
+
 char *sim_describe_ui_json(const char *udid, char **err_out) {
     @autoreleasepool {
         if (!ensure_frameworks(err_out)) return NULL;
@@ -533,6 +674,12 @@ char *sim_describe_ui_json(const char *udid, char **err_out) {
                     }
                 }
             }
+        }
+
+        if (out.count == 0) {
+            NSString *devName = ((id (*)(id, SEL))objc_msgSend)(device, sel_registerName("name"));
+            CGSize pts = get_device_screen_points(device);
+            collect_axui_from_simulator(devName ?: @"", pts, out);
         }
 
         NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
