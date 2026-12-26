@@ -142,8 +142,77 @@ pub fn button(udid: &str, name: &str) -> Result<(), String> {
 }
 
 pub fn describe_ui(udid: &str) -> Result<String, String> {
-    if let Some(res) = try_daemon(udid, "DESCRIBE") { return res; }
-    describe_direct(udid)
+    let raw = if let Some(res) = try_daemon(udid, "DESCRIBE") {
+        res?
+    } else {
+        describe_direct(udid)?
+    };
+    let refs_list = parse_ios_ax_json(&raw);
+    if refs_list.is_empty() {
+        return Ok(raw);
+    }
+    crate::refs::save_refs(udid, &refs_list);
+    Ok(crate::refs::format_refs(&refs_list))
+}
+
+fn json_str_field(obj: &str, key: &str) -> String {
+    let needle = format!("\"{}\":\"", key);
+    let Some(pos) = obj.find(&needle) else { return String::new(); };
+    let rest = &obj[pos + needle.len()..];
+    let mut out = String::new();
+    let mut esc = false;
+    for c in rest.chars() {
+        if esc {
+            out.push(c);
+            esc = false;
+        } else if c == '\\' {
+            esc = true;
+        } else if c == '"' {
+            break;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn json_int_field(obj: &str, key: &str) -> i32 {
+    let needle = format!("\"{}\":", key);
+    let Some(pos) = obj.find(&needle) else { return 0; };
+    let rest = obj[pos + needle.len()..].trim_start();
+    let num: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+    num.parse().unwrap_or(0)
+}
+
+fn parse_ios_ax_json(json: &str) -> Vec<crate::refs::UiRef> {
+    let mut out = Vec::new();
+    let mut idx = 1usize;
+    for chunk in json.split("{\"frame\":") {
+        if !chunk.contains("\"role\"") && !chunk.contains("\"label\"") {
+            continue;
+        }
+        let x = json_int_field(chunk, "x");
+        let y = json_int_field(chunk, "y");
+        let w = json_int_field(chunk, "width");
+        let h = json_int_field(chunk, "height");
+        if w <= 0 || h <= 0 { continue; }
+        let role = json_str_field(chunk, "role");
+        let id = json_str_field(chunk, "identifier");
+        let label = json_str_field(chunk, "label");
+        if id.is_empty() && label.is_empty() { continue; }
+        let short_role = role.strip_prefix("AX").unwrap_or(&role).to_lowercase();
+        out.push(crate::refs::UiRef {
+            ref_id: format!("@e{}", idx),
+            role: if short_role.is_empty() { "elem".into() } else { short_role },
+            id,
+            label,
+            cx: x + w / 2,
+            cy: y + h / 2,
+            bounds: [x, y, x + w, y + h],
+        });
+        idx += 1;
+    }
+    out
 }
 
 pub fn stop_daemon(udid: &str) -> Result<String, String> {

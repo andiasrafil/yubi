@@ -2,12 +2,12 @@
 
 **Zero-dependency native UI automation CLI, E2E flow runner, and MCP server for iOS Simulator & Android Emulator.**
 
-One **`576 KB`** single binary built in pure Rust + a tiny Objective-C bridge (`zero crates`, `no Node.js`, `no Python`, `no JVM`, `no FBSimulatorControl`, `no idb`).
+One **`625 KB`** single binary built in pure Rust + a tiny Objective-C bridge (`zero crates`, `no Node.js`, `no Python`, `no JVM`, `no FBSimulatorControl`, `no idb`).
 
 - **iOS Simulator:** Direct `CoreSimulator.framework` + `SimulatorKit.framework` (`IndigoHID`) with a resident Unix-socket daemon (`yubi serve`) — **`49.9 ms` taps** (**134x faster than XCTest**). *(Tested on standard single-display iOS Simulators such as iPhone 16; multi-display foldable simulators are not yet supported.)*
 - **Android Emulator:** Direct **ADB Wire Protocol over TCP (`127.0.0.1:5037`)** + persistent-shell daemon (`yubi serve`) — **`14.7 ms` taps**, **`6.5 ms` typing**, zero `adb` subprocess.
 - **Maestro-Compatible YAML Flows & Batch Runner:** Run `.flow` or Maestro-subset `.yaml` (`appId`, `launchApp`, `clearState`, `tapOn`, `inputText`, `swipe`, `pressKey`, `openLink`, `waitForAnimationToEnd`, `assertVisible`, `assertNotVisible`, `takeScreenshot`, `runFlow`, `${ENV_VAR}`) with `yubi test <dir/> --junit report.xml`.
-- **Native MCP Server (`yubi mcp`):** Built-in JSON-RPC 2.0 stdio server exposing 8 tools to Claude Code, Cursor, or Antigravity with **`3.29 ms`** cold startup.
+- **Native MCP Server (`yubi mcp`):** Built-in JSON-RPC 2.0 stdio server exposing **11 native tools** (`yubi_devices`, `yubi_tap` by `x/y`/`@eN`/`label`, `yubi_swipe`, `yubi_type`, `yubi_button`, `yubi_describe_ui`, `yubi_screenshot`, `yubi_logs` with lossless `/tmp` backup, `yubi_sentei`, `yubi_wait_idle`, `yubi_open_url`) to Claude Code, Cursor, or Antigravity with **`3.49 ms`** cold startup (`3.09 ms` min).
 - **Sentei (剪定) Simulator Pruning (`yubi slim` / `yubi sentei`):** Live `launchctl disable` + `remove` across 4 parallel threads (no reboot needed), pre-boot `disabled.plist` for shutdown iOS simulators, `--profile yubi` (also disables `testmanagerd`/`xctestd` since `yubi` uses direct IndigoHID), Android bloatware slimming + QuickBoot golden snapshot (`--save-snapshot`), and automatic before→after RSS RAM telemetry.
 
 ---
@@ -39,7 +39,7 @@ One **`576 KB`** single binary built in pure Rust + a tiny Objective-C bridge (`
 | Operation | Median | Min |
 |---|---:|---:|
 | **`version`** (CLI cold startup) | **`3.73 ms`** | `3.28 ms` |
-| **`mcp`** (cold init + `tools/list`, 8 tools) | **`3.29 ms`** | `3.04 ms` |
+| **`mcp`** (cold init + `tools/list`, 11 tools) | **`3.49 ms`** | `3.09 ms` |
 | **`test`** (Maestro YAML + `runFlow` + `${ENV_VAR}` + JUnit XML) | **`3.58 ms`** | `3.33 ms` |
 | **`describe-ui`** (500-node Android XML + TSV ref cache) | **`4.72 ms`** | `4.35 ms` |
 | **`tap @e250`** / **`tap --label`** (cached ref lookup) | **`3.51–3.57 ms`** | `3.29 ms` |

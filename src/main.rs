@@ -1,4 +1,5 @@
 mod android;
+mod diag;
 mod flow;
 mod ios;
 mod mcp;
@@ -49,7 +50,9 @@ fn main() {
         println!("  swipe  -t <TARGET> --x1 .. --y1 .. --x2 .. --y2 ..      Inject native swipe");
         println!("  type   -t <TARGET> --text <TEXT>                        Type text");
         println!("  button -t <TARGET> <home|back|lock|siri|recents|enter>  Press hardware/nav button");
-        println!("  describe-ui -t <TARGET> [--interactive]                 Dump UI accessibility tree");
+        println!("  describe-ui -t <TARGET> [--interactive]                 Dump UI accessibility tree with @e1 refs");
+        println!("  screenshot  -t <TARGET> [-o out.png]                    Capture PNG screenshot");
+        println!("  logs   -t <TARGET> [--app <NAME>] [--lines 40] [--all]  Fetch recent error/crash logs (lossless backup)");
         println!("  flow   -t <TARGET> <file.flow|file.yaml>                Run single E2E flow (.flow or Maestro .yaml)");
         println!("  test   -t <TARGET> <dir|file> [--junit out.xml]         Run batch test suite (.flow / .yaml)");
         println!("  serve  -t <TARGET>                                      Start resident daemon (iOS HID / Android sh)");
@@ -64,8 +67,28 @@ fn main() {
     let plat_flag = flag_val(rest, &["--platform", "-p"]);
 
     match sub {
-        "version" | "--version" | "-v" => println!("yubi 0.1.0"),
+        "version" | "--version" | "-v" => println!("yubi 0.2.0"),
         "mcp" => mcp::serve_stdio(),
+        "screenshot" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let out = flag_val(rest, &["-o", "--out", "--path"]);
+            let plat = detect_platform(&target, plat_flag.as_deref());
+            match diag::take_screenshot(plat, &target, out.as_deref()) {
+                Ok(m) => println!("{}", m),
+                Err(e) => die(&e),
+            }
+        }
+        "logs" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let app = flag_val(rest, &["--app", "--bundle", "--pkg"]);
+            let lines: usize = flag_val(rest, &["--lines", "-n"]).and_then(|s| s.parse().ok()).unwrap_or(40);
+            let errors_only = !rest.iter().any(|a| a == "--all");
+            let plat = detect_platform(&target, plat_flag.as_deref());
+            match diag::fetch_logs(plat, &target, app.as_deref(), lines, errors_only) {
+                Ok(m) => println!("{}", m),
+                Err(e) => die(&e),
+            }
+        }
         "slim" | "sentei" => {
             let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
             let plat = detect_platform(&target, plat_flag.as_deref());
@@ -123,15 +146,23 @@ fn main() {
                 refs::find_by_ref(&cached, &r).unwrap_or_else(|| die(&format!("Ref '{}' not found in cache for {}", r, target)))
             } else if let Some(id_q) = id_arg {
                 let mut cached = refs::load_refs(&target);
-                if refs::find_by_id(&cached, &id_q).is_none() && detect_platform(&target, plat_flag.as_deref()) == "android" {
-                    let _ = android::describe_ui(&target, false);
+                if refs::find_by_id(&cached, &id_q).is_none() {
+                    let _ = if detect_platform(&target, plat_flag.as_deref()) == "ios" {
+                        ios::describe_ui(&target)
+                    } else {
+                        android::describe_ui(&target, false)
+                    };
                     cached = refs::load_refs(&target);
                 }
                 refs::find_by_id(&cached, &id_q).unwrap_or_else(|| die(&format!("Element id='{}' not found", id_q)))
             } else if let Some(lbl_q) = label_arg {
                 let mut cached = refs::load_refs(&target);
-                if refs::find_by_label(&cached, &lbl_q).is_none() && detect_platform(&target, plat_flag.as_deref()) == "android" {
-                    let _ = android::describe_ui(&target, false);
+                if refs::find_by_label(&cached, &lbl_q).is_none() {
+                    let _ = if detect_platform(&target, plat_flag.as_deref()) == "ios" {
+                        ios::describe_ui(&target)
+                    } else {
+                        android::describe_ui(&target, false)
+                    };
                     cached = refs::load_refs(&target);
                 }
                 refs::find_by_label(&cached, &lbl_q).unwrap_or_else(|| die(&format!("Element label='{}' not found", lbl_q)))
@@ -203,15 +234,6 @@ fn main() {
             };
             match res {
                 Ok(out) => print!("{}", out),
-                Err(e) => die(&e),
-            }
-        }
-        "screenshot" => {
-            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
-            let out = flag_val(rest, &["--out", "-o"]).unwrap_or_else(|| "screenshot.png".to_string());
-            let plat = detect_platform(&target, plat_flag.as_deref());
-            match flow::take_screenshot_bytes(plat, &target, &out) {
-                Ok(b) => println!("Saved {} ({} bytes)", out, b.len()),
                 Err(e) => die(&e),
             }
         }

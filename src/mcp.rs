@@ -1,4 +1,4 @@
-use crate::{android, flow, ios};
+use crate::{android, diag, flow, ios, refs, slim};
 use std::io::{self, BufRead, Write};
 
 fn json_escape(s: &str) -> String {
@@ -75,11 +75,14 @@ fn is_ios(target: &str) -> bool {
 fn tools_schema() -> &'static str {
     r#"{"tools":[
 {"name":"yubi_devices","description":"List connected iOS Simulators and Android Emulators","inputSchema":{"type":"object","properties":{}}},
-{"name":"yubi_tap","description":"Tap on iOS Simulator or Android Emulator","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"}},"required":["target","x","y"]}},
+{"name":"yubi_tap","description":"Tap by x/y coordinates, @eN ref, or element label on iOS Simulator or Android Emulator","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"ref":{"type":"string"},"label":{"type":"string"}},"required":["target"]}},
 {"name":"yubi_swipe","description":"Swipe on iOS Simulator or Android Emulator","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"x1":{"type":"number"},"y1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"duration":{"type":"number"}},"required":["target","x1","y1","x2","y2"]}},
 {"name":"yubi_type","description":"Type text on iOS Simulator or Android Emulator","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"}},"required":["target","text"]}},
 {"name":"yubi_button","description":"Press hardware/nav button (home, back, lock, recents, enter)","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"button":{"type":"string"}},"required":["target","button"]}},
-{"name":"yubi_describe_ui","description":"Capture UI accessibility tree with @e1 refs","inputSchema":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}},
+{"name":"yubi_describe_ui","description":"Capture UI accessibility tree with compact @e1 refs","inputSchema":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}},
+{"name":"yubi_screenshot","description":"Capture PNG screenshot of iOS Simulator or Android Emulator","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"path":{"type":"string"}},"required":["target"]}},
+{"name":"yubi_logs","description":"Fetch recent error/crash logs for target simulator or emulator (saves full lossless log to /tmp)","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"app":{"type":"string"},"lines":{"type":"number"},"errors_only":{"type":"boolean"}},"required":["target"]}},
+{"name":"yubi_sentei","description":"Prune non-core simulator daemons or Android bloatware to cut RAM (live, no reboot)","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"profile":{"type":"string"},"keep":{"type":"string"},"off":{"type":"boolean"}},"required":["target"]}},
 {"name":"yubi_wait_idle","description":"Wait until screen pixels stabilize","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"timeout":{"type":"number"}},"required":["target"]}},
 {"name":"yubi_open_url","description":"Open deep link URL on target","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"url":{"type":"string"}},"required":["target","url"]}}
 ]}"#
@@ -97,10 +100,23 @@ fn handle_tool_call(req: &str) -> Result<String, String> {
             Ok(format!("iOS: {}\nAndroid:\n{}", ios_d, and_d))
         }
         "yubi_tap" => {
-            let x = extract_num(req, "x").ok_or("missing x")?;
-            let y = extract_num(req, "y").ok_or("missing y")?;
+            let (x, y) = if let Some(ref_id) = extract_str(req, "ref") {
+                let cached = refs::load_refs(&target);
+                refs::find_by_ref(&cached, &ref_id).ok_or_else(|| format!("Ref '{}' not found", ref_id))?
+            } else if let Some(lbl) = extract_str(req, "label") {
+                let mut cached = refs::load_refs(&target);
+                if refs::find_by_label(&cached, &lbl).is_none() {
+                    let _ = if plat == "ios" { ios::describe_ui(&target) } else { android::describe_ui(&target, true) };
+                    cached = refs::load_refs(&target);
+                }
+                refs::find_by_label(&cached, &lbl).ok_or_else(|| format!("Label '{}' not found", lbl))?
+            } else {
+                let x = extract_num(req, "x").ok_or("missing x (or ref/label)")?;
+                let y = extract_num(req, "y").ok_or("missing y")?;
+                (x, y)
+            };
             if plat == "ios" { ios::tap(&target, x, y)?; } else { android::tap(&target, x, y)?; }
-            Ok(format!("Tapped ({}, {}) on {}", x, y, target))
+            Ok(format!("Tapped ({:.0}, {:.0}) on {}", x, y, target))
         }
         "yubi_swipe" => {
             let x1 = extract_num(req, "x1").ok_or("missing x1")?;
@@ -124,6 +140,23 @@ fn handle_tool_call(req: &str) -> Result<String, String> {
         }
         "yubi_describe_ui" => {
             if plat == "ios" { ios::describe_ui(&target) } else { android::describe_ui(&target, true) }
+        }
+        "yubi_screenshot" => {
+            let path = extract_str(req, "path");
+            diag::take_screenshot(plat, &target, path.as_deref())
+        }
+        "yubi_logs" => {
+            let app = extract_str(req, "app");
+            let lines = extract_num(req, "lines").unwrap_or(40.0) as usize;
+            let errors_only = !req.contains("\"errors_only\":false");
+            diag::fetch_logs(plat, &target, app.as_deref(), lines, errors_only)
+        }
+        "yubi_sentei" => {
+            let profile = extract_str(req, "profile").unwrap_or_else(|| "yubi".into());
+            let keep = extract_str(req, "keep");
+            let off = req.contains("\"off\":true");
+            slim::run_slim(plat, &target, &profile, keep.as_deref(), !off, false, None, false)?;
+            Ok(format!("Sentei ({}) applied to {} [profile={}]", if off { "off" } else { "on" }, target, profile))
         }
         "yubi_wait_idle" => {
             let secs = extract_num(req, "timeout").unwrap_or(10.0) as u64;
@@ -152,7 +185,7 @@ pub fn serve_stdio() {
 
         let resp = match method.as_str() {
             "initialize" => format!(
-                r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"yubi","version":"0.1.0"}}}}}}"#,
+                r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"yubi","version":"0.2.0"}}}}}}"#,
                 id
             ),
             "notifications/initialized" => continue,
