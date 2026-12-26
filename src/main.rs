@@ -3,6 +3,7 @@ mod flow;
 mod ios;
 mod mcp;
 mod refs;
+mod slim;
 
 use std::env;
 use std::fs;
@@ -53,6 +54,7 @@ fn main() {
         println!("  test   -t <TARGET> <dir|file> [--junit out.xml]         Run batch test suite (.flow / .yaml)");
         println!("  serve  -t <TARGET>                                      Start resident daemon (iOS HID / Android sh)");
         println!("  stop   -t <TARGET>                                      Stop resident daemon");
+        println!("  slim   -t <TARGET> [--profile yubi|standard] [--off]    Slim simulator/emulator RAM (live bootout / pre-boot)");
         println!("  mcp                                                     Start native JSON-RPC 2.0 MCP stdio server");
         return;
     }
@@ -64,6 +66,19 @@ fn main() {
     match sub {
         "version" | "--version" | "-v" => println!("yubi 0.1.0"),
         "mcp" => mcp::serve_stdio(),
+        "slim" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let plat = detect_platform(&target, plat_flag.as_deref());
+            let profile = flag_val(rest, &["--profile"]).unwrap_or_else(|| "yubi".into());
+            let keep = flag_val(rest, &["--keep"]);
+            let save_snap = flag_val(rest, &["--save-snapshot"]);
+            let enable = !rest.iter().any(|a| a == "--off" || a == "off");
+            let reboot = rest.iter().any(|a| a == "--reboot");
+            let dry_run = rest.iter().any(|a| a == "--dry-run" || a == "-n");
+            if let Err(e) = slim::run_slim(plat, &target, &profile, keep.as_deref(), enable, reboot, save_snap.as_deref(), dry_run) {
+                die(&e);
+            }
+        }
         "devices" => {
             println!("=== iOS Simulators (CoreSimulator) ===");
             match ios::list_devices_json() {
