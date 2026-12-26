@@ -54,7 +54,7 @@ fn main() {
         println!("  test   -t <TARGET> <dir|file> [--junit out.xml]         Run batch test suite (.flow / .yaml)");
         println!("  serve  -t <TARGET>                                      Start resident daemon (iOS HID / Android sh)");
         println!("  stop   -t <TARGET>                                      Stop resident daemon");
-        println!("  slim   -t <TARGET> [--profile yubi|standard] [--off]    Slim simulator/emulator RAM (live bootout / pre-boot)");
+        println!("  slim   -t <TARGET> [--profile yubi|standard] [--off]    Sentei (剪定) simulator pruning (alias: sentei)");
         println!("  mcp                                                     Start native JSON-RPC 2.0 MCP stdio server");
         return;
     }
@@ -66,7 +66,7 @@ fn main() {
     match sub {
         "version" | "--version" | "-v" => println!("yubi 0.1.0"),
         "mcp" => mcp::serve_stdio(),
-        "slim" => {
+        "slim" | "sentei" => {
             let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
             let plat = detect_platform(&target, plat_flag.as_deref());
             let profile = flag_val(rest, &["--profile"]).unwrap_or_else(|| "yubi".into());
