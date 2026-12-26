@@ -1,4 +1,4 @@
-use crate::{android, diag, flow, ios, refs, slim};
+use crate::{android, diag, flow, ios, map, proof, refs, slim};
 use std::io::{self, BufRead, Write};
 
 fn json_escape(s: &str) -> String {
@@ -81,6 +81,8 @@ fn tools_schema() -> &'static str {
 {"name":"yubi_button","description":"Press hardware/nav button (home, back, lock, recents, enter)","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"button":{"type":"string"}},"required":["target","button"]}},
 {"name":"yubi_describe_ui","description":"Capture UI accessibility tree with compact @e1 refs","inputSchema":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}},
 {"name":"yubi_screenshot","description":"Capture PNG screenshot of iOS Simulator or Android Emulator","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"path":{"type":"string"}},"required":["target"]}},
+{"name":"yubi_proof","description":"Generate Figma-style redline proof PNG (dimensions, spacing gaps, sampled hex colors) + optional HTML spec report","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"path":{"type":"string"},"html":{"type":"boolean"},"design":{"type":"string"}},"required":["target"]}},
+{"name":"yubi_map","description":"Save, list, or navigate to a saved semantic feature map (.yubi/maps)","inputSchema":{"type":"object","properties":{"action":{"type":"string"},"feature":{"type":"string"},"target":{"type":"string"},"deep_link":{"type":"string"}},"required":["action"]}},
 {"name":"yubi_logs","description":"Fetch recent error/crash logs for target simulator or emulator (saves full lossless log to /tmp)","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"app":{"type":"string"},"lines":{"type":"number"},"errors_only":{"type":"boolean"}},"required":["target"]}},
 {"name":"yubi_sentei","description":"Prune non-core simulator daemons or Android bloatware to cut RAM (live, no reboot)","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"profile":{"type":"string"},"keep":{"type":"string"},"off":{"type":"boolean"}},"required":["target"]}},
 {"name":"yubi_wait_idle","description":"Wait until screen pixels stabilize","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"timeout":{"type":"number"}},"required":["target"]}},
@@ -144,6 +146,23 @@ fn handle_tool_call(req: &str) -> Result<String, String> {
         "yubi_screenshot" => {
             let path = extract_str(req, "path");
             diag::take_screenshot(plat, &target, path.as_deref())
+        }
+        "yubi_proof" => {
+            let path = extract_str(req, "path");
+            let design = extract_str(req, "design");
+            let html = req.contains("\"html\":true");
+            proof::generate_proof(plat, &target, path.as_deref(), html, design.as_deref())
+        }
+        "yubi_map" => {
+            let action = extract_str(req, "action").unwrap_or_else(|| "list".into());
+            let feature = extract_str(req, "feature").unwrap_or_default();
+            let dl = extract_str(req, "deep_link");
+            match action.as_str() {
+                "list" => map::list_features(),
+                "save" => map::save_feature(plat, &target, &feature, &[], dl.as_deref()),
+                "goto" => map::goto_feature(plat, &target, &feature),
+                _ => Err(format!("Unknown yubi_map action '{}'", action)),
+            }
         }
         "yubi_logs" => {
             let app = extract_str(req, "app");

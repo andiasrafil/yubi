@@ -2,6 +2,16 @@ use std::fs;
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+fn find_adb() -> String {
+    if let Ok(home) = std::env::var("HOME") {
+        let p = format!("{}/Library/Android/sdk/platform-tools/adb", home);
+        if std::path::Path::new(&p).exists() {
+            return p;
+        }
+    }
+    "adb".to_string()
+}
+
 fn safe_name(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
@@ -30,7 +40,7 @@ pub fn take_screenshot(platform: &str, target: &str, out_path: Option<&str>) -> 
             ));
         }
     } else {
-        let out = Command::new("adb")
+        let out = Command::new(find_adb())
             .args(["-s", target, "exec-out", "screencap", "-p"])
             .output()
             .map_err(|e| format!("Failed running adb screencap: {}", e))?;
@@ -114,7 +124,7 @@ pub fn fetch_logs(
         if errors_only {
             args.push("*:E".to_string());
         }
-        let out = Command::new("adb")
+        let out = Command::new(find_adb())
             .args(&args)
             .output()
             .map_err(|e| format!("Failed running adb logcat: {}", e))?;

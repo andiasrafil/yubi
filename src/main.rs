@@ -2,7 +2,9 @@ mod android;
 mod diag;
 mod flow;
 mod ios;
+mod map;
 mod mcp;
+mod proof;
 mod refs;
 mod slim;
 
@@ -52,6 +54,8 @@ fn main() {
         println!("  button -t <TARGET> <home|back|lock|siri|recents|enter>  Press hardware/nav button");
         println!("  describe-ui -t <TARGET> [--interactive]                 Dump UI accessibility tree with @e1 refs");
         println!("  screenshot  -t <TARGET> [-o out.png]                    Capture PNG screenshot");
+        println!("  proof  -t <TARGET> [-o proof.png] [--html] [--design p] Render Figma-style redline PNG (+ hex & gaps)");
+        println!("  map    <save|list|goto> [feature] [-t <TARGET>]         Save & replay semantic feature navigation maps");
         println!("  logs   -t <TARGET> [--app <NAME>] [--lines 40] [--all]  Fetch recent error/crash logs (lossless backup)");
         println!("  flow   -t <TARGET> <file.flow|file.yaml>                Run single E2E flow (.flow or Maestro .yaml)");
         println!("  test   -t <TARGET> <dir|file> [--junit out.xml]         Run batch test suite (.flow / .yaml)");
@@ -67,8 +71,58 @@ fn main() {
     let plat_flag = flag_val(rest, &["--platform", "-p"]);
 
     match sub {
-        "version" | "--version" | "-v" => println!("yubi 0.2.0"),
+        "version" | "--version" | "-v" => println!("yubi 0.3.0"),
         "mcp" => mcp::serve_stdio(),
+        "proof" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let out = flag_val(rest, &["-o", "--out", "--path"]);
+            let design = flag_val(rest, &["--design", "--mockup"]);
+            let html = rest.iter().any(|a| a == "--html");
+            let plat = detect_platform(&target, plat_flag.as_deref());
+            match proof::generate_proof(plat, &target, out.as_deref(), html, design.as_deref()) {
+                Ok(m) => println!("{}", m),
+                Err(e) => die(&e),
+            }
+        }
+        "map" => {
+            let action = rest.first().map(|s| s.as_str()).unwrap_or("list");
+            match action {
+                "list" => match map::list_features() {
+                    Ok(m) => println!("{}", m),
+                    Err(e) => die(&e),
+                },
+                "save" => {
+                    let feature = rest.get(1).cloned().unwrap_or_else(|| die("Usage: yubi map save <feature> -t <TARGET> [--step tap_label:Foo] [--deep-link url]"));
+                    let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+                    let dl = flag_val(rest, &["--deep-link", "--url"]);
+                    let mut steps = Vec::new();
+                    let mut k = 0;
+                    while k < rest.len() {
+                        if rest[k] == "--step" {
+                            if let Some(v) = rest.get(k + 1) { steps.push(v.clone()); }
+                            k += 2;
+                        } else {
+                            k += 1;
+                        }
+                    }
+                    let plat = detect_platform(&target, plat_flag.as_deref());
+                    match map::save_feature(plat, &target, &feature, &steps, dl.as_deref()) {
+                        Ok(m) => println!("{}", m),
+                        Err(e) => die(&e),
+                    }
+                }
+                "goto" => {
+                    let feature = rest.get(1).cloned().unwrap_or_else(|| die("Usage: yubi map goto <feature> -t <TARGET>"));
+                    let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+                    let plat = detect_platform(&target, plat_flag.as_deref());
+                    match map::goto_feature(plat, &target, &feature) {
+                        Ok(m) => println!("{}", m),
+                        Err(e) => die(&e),
+                    }
+                }
+                _ => die("Usage: yubi map <save|list|goto> ..."),
+            }
+        }
         "screenshot" => {
             let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
             let out = flag_val(rest, &["-o", "--out", "--path"]);

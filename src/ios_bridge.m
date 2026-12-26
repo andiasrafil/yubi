@@ -187,6 +187,9 @@ typedef id (^BonsaiAXBridgeBlock)(id request);
 @end
 
 @implementation BonsaiAXBridge
+- (BonsaiAXBridgeBlock)accessibilityTranslationDelegateBridgeCallback {
+    return [self accessibilityTranslationDelegateBridgeCallbackWithToken:nil];
+}
 - (BonsaiAXBridgeBlock)accessibilityTranslationDelegateBridgeCallbackWithToken:(NSString *)token {
     id device = self.simDevice;
     return ^id(id request) {
@@ -205,8 +208,14 @@ typedef id (^BonsaiAXBridgeBlock)(id request);
         return result;
     };
 }
+- (id)accessibilityTranslationRootParent {
+    return nil;
+}
 - (id)accessibilityTranslationRootParentWithToken:(NSString *)token {
     return nil;
+}
+- (CGRect)accessibilityTranslationConvertPlatformFrameToSystem:(CGRect)rect {
+    return rect;
 }
 - (CGRect)accessibilityTranslationConvertPlatformFrameToSystem:(CGRect)rect withToken:(NSString *)token {
     return rect;
@@ -491,6 +500,15 @@ char *sim_describe_ui_json(const char *udid, char **err_out) {
             bridge.simDevice = device;
             g_axBridges[token] = bridge;
         }
+        if ([translator respondsToSelector:sel_registerName("setSupportsDelegateTokens:")]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(translator, sel_registerName("setSupportsDelegateTokens:"), YES);
+        }
+        if ([translator respondsToSelector:sel_registerName("setBridgeDelegate:")]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(translator, sel_registerName("setBridgeDelegate:"), bridge);
+        }
+        if ([translator respondsToSelector:sel_registerName("setBridgeTokenDelegate:")]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(translator, sel_registerName("setBridgeTokenDelegate:"), bridge);
+        }
         if ([translator respondsToSelector:sel_registerName("registerBridgeTokenDelegate:requestResolvingBehavior:cachedTreeClientType:forToken:")]) {
             ((void (*)(id, SEL, id, NSUInteger, NSUInteger, id))objc_msgSend)(
                 translator,
@@ -608,4 +626,203 @@ int32_t sim_describe_buf(const uint8_t *udid_p, size_t udid_n, uint8_t *buf, siz
     if (n > 0) memcpy(buf, json, n);
     free(json);
     return (int32_t)n;
+}
+
+// MARK: - Native CoreGraphics Redline Proof Renderer (yubi proof)
+
+static NSString *sample_hex_at(NSBitmapImageRep *rep, NSInteger px, NSInteger py) {
+    NSInteger w = rep.pixelsWide;
+    NSInteger h = rep.pixelsHigh;
+    if (w <= 0 || h <= 0) return @"#000000";
+    if (px < 0) px = 0;
+    if (py < 0) py = 0;
+    if (px >= w) px = w - 1;
+    if (py >= h) py = h - 1;
+    NSColor *c = [[rep colorAtX:px y:py] colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+    if (!c) return @"#000000";
+    int r = (int)round(c.redComponent * 255.0);
+    int g = (int)round(c.greenComponent * 255.0);
+    int b = (int)round(c.blueComponent * 255.0);
+    return [NSString stringWithFormat:@"#%02X%02X%02X", r, g, b];
+}
+
+static void draw_badge(NSString *text, CGPoint pt, NSColor *bg, NSColor *fg, CGFloat fontSize) {
+    NSFont *font = [NSFont monospacedSystemFontOfSize:fontSize weight:NSFontWeightBold];
+    NSDictionary *attrs = @{ NSFontAttributeName: font, NSForegroundColorAttributeName: fg };
+    NSSize sz = [text sizeWithAttributes:attrs];
+    CGFloat padX = fontSize * 0.45;
+    CGFloat padY = fontSize * 0.22;
+    CGRect box = CGRectMake(pt.x, pt.y, sz.width + padX * 2, sz.height + padY * 2);
+    NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:box xRadius:fontSize * 0.35 yRadius:fontSize * 0.35];
+    [bg setFill];
+    [pill fill];
+    [text drawAtPoint:CGPointMake(box.origin.x + padX, box.origin.y + padY) withAttributes:attrs];
+}
+
+int yubi_render_proof_png(
+    const char *src_png,
+    const char *dst_png,
+    const char *elements_tsv,
+    double screen_w_pts,
+    double screen_h_pts,
+    char **err_out
+) {
+    @autoreleasepool {
+        NSString *srcPath = [NSString stringWithUTF8String:src_png];
+        NSString *dstPath = [NSString stringWithUTF8String:dst_png];
+        NSData *srcData = [NSData dataWithContentsOfFile:srcPath];
+        if (!srcData) {
+            if (err_out) *err_out = strdup("Cannot read source PNG");
+            return -1;
+        }
+        NSBitmapImageRep *srcRep = [NSBitmapImageRep imageRepWithData:srcData];
+        if (!srcRep) {
+            if (err_out) *err_out = strdup("Invalid source PNG");
+            return -1;
+        }
+
+        NSInteger pxW = srcRep.pixelsWide;
+        NSInteger pxH = srcRep.pixelsHigh;
+        double ptsW = (screen_w_pts > 10.0) ? screen_w_pts : (double)pxW;
+        double ptsH = (screen_h_pts > 10.0) ? screen_h_pts : (double)pxH;
+        double scaleX = (double)pxW / ptsW;
+        double scaleY = (double)pxH / ptsH;
+        CGFloat uiScale = (CGFloat)fmax(1.0, scaleX);
+
+        NSBitmapImageRep *outRep = [[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:NULL
+                          pixelsWide:pxW
+                          pixelsHigh:pxH
+                       bitsPerSample:8
+                     samplesPerPixel:4
+                            hasAlpha:YES
+                            isPlanar:NO
+                      colorSpaceName:NSCalibratedRGBColorSpace
+                         bytesPerRow:0
+                        bitsPerPixel:0];
+        if (!outRep) {
+            if (err_out) *err_out = strdup("Failed allocating output bitmap");
+            return -1;
+        }
+
+        NSGraphicsContext *baseCtx = [NSGraphicsContext graphicsContextWithBitmapImageRep:outRep];
+        [NSGraphicsContext saveGraphicsState];
+        [NSGraphicsContext setCurrentContext:baseCtx];
+
+        // Draw base screenshot in standard bottom-left AppKit coordinates
+        [srcRep drawInRect:NSMakeRect(0, 0, pxW, pxH)];
+        [NSGraphicsContext restoreGraphicsState];
+
+        // Switch to a properly flipped NSGraphicsContext so top-left coords AND text render right-side-up
+        CGContextRef cg = baseCtx.CGContext;
+        CGContextSaveGState(cg);
+        CGContextTranslateCTM(cg, 0, (CGFloat)pxH);
+        CGContextScaleCTM(cg, 1.0, -1.0);
+        NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithCGContext:cg flipped:YES];
+        [NSGraphicsContext saveGraphicsState];
+        [NSGraphicsContext setCurrentContext:ctx];
+
+        // Parse TSV elements: ref_id \t role \t id \t label \t x1,y1,x2,y2
+        NSString *tsv = [NSString stringWithUTF8String:elements_tsv ?: ""];
+        NSArray<NSString *> *lines = [tsv componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+
+        NSColor *redline = [NSColor colorWithSRGBRed:0.88 green:0.11 blue:0.28 alpha:0.95];
+        NSColor *redFill = [NSColor colorWithSRGBRed:0.88 green:0.11 blue:0.28 alpha:0.08];
+        NSColor *gapColor = [NSColor colorWithSRGBRed:0.06 green:0.72 blue:0.50 alpha:0.95];
+        NSColor *badgeBg = [NSColor colorWithSRGBRed:0.08 green:0.10 blue:0.09 alpha:0.88];
+
+        NSMutableArray<NSValue *> *rectsPt = [NSMutableArray array];
+        NSInteger drawn = 0;
+
+        for (NSString *line in lines) {
+            if (line.length == 0) continue;
+            NSArray<NSString *> *cols = [line componentsSeparatedByString:@"\t"];
+            if (cols.count < 5) continue;
+            NSArray<NSString *> *b = [cols[4] componentsSeparatedByString:@","];
+            if (b.count != 4) continue;
+            double x1 = [b[0] doubleValue];
+            double y1 = [b[1] doubleValue];
+            double x2 = [b[2] doubleValue];
+            double y2 = [b[3] doubleValue];
+            double wPt = x2 - x1;
+            double hPt = y2 - y1;
+            if (wPt <= 2 || hPt <= 2) continue;
+            // Skip full-screen container boxes so individual components stay legible
+            if (wPt >= ptsW * 0.96 && hPt >= ptsH * 0.85) continue;
+
+            CGRect rPx = CGRectMake(x1 * scaleX, y1 * scaleY, wPt * scaleX, hPt * scaleY);
+            [rectsPt addObject:[NSValue valueWithRect:NSMakeRect(x1, y1, wPt, hPt)]];
+
+            // Sample real background hex slightly inside top-left of element
+            NSInteger sx = (NSInteger)((x1 + fmin(6.0, wPt * 0.15)) * scaleX);
+            NSInteger sy = (NSInteger)((y1 + fmin(6.0, hPt * 0.25)) * scaleY);
+            NSString *hex = sample_hex_at(srcRep, sx, sy);
+
+            // Bounding box
+            NSBezierPath *box = [NSBezierPath bezierPathWithRect:rPx];
+            [redFill setFill];
+            [box fill];
+            [box setLineWidth:1.5 * uiScale];
+            [redline setStroke];
+            [box stroke];
+
+            // Left margin guide if inset from screen edge
+            if (x1 >= 6.0 && x1 <= 64.0) {
+                NSBezierPath *mLine = [NSBezierPath bezierPath];
+                CGFloat midY = rPx.origin.y + rPx.size.height * 0.5;
+                [mLine moveToPoint:CGPointMake(0, midY)];
+                [mLine lineToPoint:CGPointMake(rPx.origin.x, midY)];
+                CGFloat dash[2] = { 3.0 * uiScale, 2.0 * uiScale };
+                [mLine setLineDash:dash count:2 phase:0];
+                [mLine setLineWidth:1.2 * uiScale];
+                [gapColor setStroke];
+                [mLine stroke];
+                draw_badge([NSString stringWithFormat:@"%.0f", x1],
+                           CGPointMake(2 * uiScale, midY - 7 * uiScale),
+                           gapColor, [NSColor whiteColor], 8.0 * uiScale);
+            }
+
+            // Dimension + sampled hex pill badge
+            NSString *tag = [NSString stringWithFormat:@"%@ %.0f×%.0f %@", cols[0], wPt, hPt, hex];
+            CGFloat badgeY = rPx.origin.y - 16.0 * uiScale;
+            if (badgeY < 4.0 * uiScale) badgeY = rPx.origin.y + 3.0 * uiScale;
+            draw_badge(tag, CGPointMake(rPx.origin.x, badgeY), badgeBg, [NSColor whiteColor], 9.0 * uiScale);
+            drawn++;
+        }
+
+        // Draw vertical gap callouts between consecutive non-overlapping stacked elements
+        for (NSUInteger i = 1; i < rectsPt.count; i++) {
+            NSRect prev = [rectsPt[i - 1] rectValue];
+            NSRect curr = [rectsPt[i] rectValue];
+            double gap = curr.origin.y - (prev.origin.y + prev.size.height);
+            if (gap >= 4.0 && gap <= 80.0) {
+                CGFloat gx = (CGFloat)((curr.origin.x + curr.size.width * 0.5) * scaleX);
+                CGFloat gy1 = (CGFloat)((prev.origin.y + prev.size.height) * scaleY);
+                CGFloat gy2 = (CGFloat)(curr.origin.y * scaleY);
+                NSBezierPath *gLine = [NSBezierPath bezierPath];
+                [gLine moveToPoint:CGPointMake(gx, gy1)];
+                [gLine lineToPoint:CGPointMake(gx, gy2)];
+                [gLine setLineWidth:1.6 * uiScale];
+                [gapColor setStroke];
+                [gLine stroke];
+                draw_badge([NSString stringWithFormat:@"gap %.0fpt", gap],
+                           CGPointMake(gx + 4 * uiScale, (gy1 + gy2) * 0.5 - 7 * uiScale),
+                           gapColor, [NSColor whiteColor], 8.5 * uiScale);
+            }
+        }
+
+        // Top watermark pill
+        NSString *hdr = [NSString stringWithFormat:@"yubi proof · %.0f×%.0fpt · %ld elems", ptsW, ptsH, (long)drawn];
+        draw_badge(hdr, CGPointMake(10 * uiScale, 8 * uiScale), redline, [NSColor whiteColor], 10.0 * uiScale);
+
+        [NSGraphicsContext restoreGraphicsState];
+        CGContextRestoreGState(cg);
+
+        NSData *pngData = [outRep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        if (!pngData || ![pngData writeToFile:dstPath atomically:YES]) {
+            if (err_out) *err_out = strdup("Failed writing proof PNG");
+            return -1;
+        }
+        return (int)drawn;
+    }
 }
