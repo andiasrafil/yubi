@@ -91,7 +91,8 @@ fn tools_schema() -> &'static str {
 {"name":"yubi_terminate_app","description":"Force-stop / terminate an app on target","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"app_id":{"type":"string"}},"required":["target","app_id"]}},
 {"name":"yubi_list_apps","description":"List installed 3rd-party apps on target","inputSchema":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}},
 {"name":"yubi_flow","description":"Execute a Maestro-compatible .yaml or .flow E2E script (supports scrollUntilVisible, repeat, extendedWaitUntil)","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"file":{"type":"string"}},"required":["target","file"]}},
-{"name":"yubi_clipboard","description":"Get or set device clipboard text","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"}},"required":["target"]}}
+{"name":"yubi_clipboard","description":"Get or set device clipboard text","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"}},"required":["target"]}},
+{"name":"yubi_posture","description":"Change foldable device posture (folded, unfolded, half) or screen geometry (WxH[@scale]) for responsive UI validation","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"mode":{"type":"string"},"geometry":{"type":"string"},"display":{"type":"string"}},"required":["target","mode"]}}
 ]}"#
 }
 
@@ -207,6 +208,12 @@ fn handle_tool_call(req: &str) -> Result<String, String> {
         "yubi_clipboard" => {
             let txt = extract_str(req, "text");
             diag::clipboard(plat, &target, txt.as_deref())
+        }
+        "yubi_posture" => {
+            let mode = extract_str(req, "mode").ok_or("missing mode (folded|unfolded|half|geometry)")?;
+            let geom = extract_str(req, "geometry");
+            let disp = extract_str(req, "display");
+            diag::set_posture(plat, &target, &mode, geom.as_deref(), disp.as_deref())
         }
         _ => Err(format!("Unknown tool '{}'", name)),
     }

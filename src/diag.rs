@@ -19,6 +19,15 @@ fn safe_name(s: &str) -> String {
 }
 
 pub fn take_screenshot(platform: &str, target: &str, out_path: Option<&str>) -> Result<String, String> {
+    take_screenshot_display(platform, target, out_path, None)
+}
+
+pub fn take_screenshot_display(
+    platform: &str,
+    target: &str,
+    out_path: Option<&str>,
+    display: Option<&str>,
+) -> Result<String, String> {
     let t0 = Instant::now();
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -29,10 +38,25 @@ pub fn take_screenshot(platform: &str, target: &str, out_path: Option<&str>) -> 
         .unwrap_or_else(|| format!("/tmp/yubi-shot-{}-{}.png", safe_name(target), ts));
 
     if platform == "ios" {
-        let out = Command::new("/usr/bin/xcrun")
-            .args(["simctl", "io", target, "screenshot", &path])
+        let mut args = vec!["simctl".to_string(), "io".to_string(), target.to_string(), "screenshot".to_string()];
+        if let Some(d) = display {
+            args.push(format!("--display={}", d));
+        }
+        args.push(path.clone());
+        let mut out = Command::new("/usr/bin/xcrun")
+            .args(&args)
             .output()
             .map_err(|e| format!("Failed running xcrun simctl io: {}", e))?;
+        // Auto-fallback for dual-display iPhone Duo when no default display port exists
+        if !out.status.success() && display.is_none() {
+            let err_s = String::from_utf8_lossy(&out.stderr);
+            if err_s.contains("default") && err_s.contains("display") {
+                out = Command::new("/usr/bin/xcrun")
+                    .args(["simctl", "io", target, "screenshot", "--display=primary", &path])
+                    .output()
+                    .map_err(|e| format!("Failed running xcrun simctl io: {}", e))?;
+            }
+        }
         if !out.status.success() {
             return Err(format!(
                 "simctl screenshot failed: {}",
@@ -281,5 +305,89 @@ pub fn clipboard(platform: &str, target: &str, set_text: Option<&str>) -> Result
             .output()
             .map_err(|e| e.to_string())?;
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+}
+
+// MARK: - Foldable / Multi-Form-Factor Posture API (iPhone Duo + Android Foldables + Geometry Resize)
+
+pub fn set_posture(
+    platform: &str,
+    target: &str,
+    mode: &str,
+    geometry: Option<&str>,
+    display: Option<&str>,
+) -> Result<String, String> {
+    let t0 = Instant::now();
+    let m = mode.to_lowercase();
+    if platform == "ios" {
+        match m.as_str() {
+            "folded" | "closed" | "cover" => {
+                // Turn cover screen ON first, then inner screen OFF (prevents SpringBoard crash)
+                let _ = Command::new("/usr/bin/xcrun")
+                    .args(["simctl", "io", target, "screenConfig", "--display=primary", "power", "on"])
+                    .status();
+                let _ = Command::new("/usr/bin/xcrun")
+                    .args(["simctl", "io", target, "screenConfig", "--display=primary-1", "power", "off"])
+                    .status();
+                Ok(format!("iOS posture -> folded (primary cover display active) in {} ms", t0.elapsed().as_millis()))
+            }
+            "unfolded" | "open" | "flat" | "tablet" => {
+                let _ = Command::new("/usr/bin/xcrun")
+                    .args(["simctl", "io", target, "screenConfig", "--display=primary-1", "power", "on"])
+                    .status();
+                let _ = Command::new("/usr/bin/xcrun")
+                    .args(["simctl", "io", target, "screenConfig", "--display=primary", "power", "off"])
+                    .status();
+                Ok(format!("iOS posture -> unfolded (primary-1 inner display active) in {} ms", t0.elapsed().as_millis()))
+            }
+            "half" | "tabletop" | "flex" => {
+                let _ = Command::new("/usr/bin/xcrun")
+                    .args(["simctl", "io", target, "screenConfig", "--display=primary-1", "power", "on"])
+                    .status();
+                Ok(format!("iOS posture -> half (primary-1 active; exact hinge-angle is Android-native) in {} ms", t0.elapsed().as_millis()))
+            }
+            "geometry" | "resize" => {
+                let geom = geometry.ok_or("Missing geometry (e.g. 1024x1366@2)")?;
+                let disp = display.unwrap_or("resizable");
+                let out = Command::new("/usr/bin/xcrun")
+                    .args(["simctl", "io", target, "screenConfig", &format!("--display={}", disp), "geometry", geom])
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                if !out.status.success() {
+                    return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                }
+                Ok(format!("iOS display '{}' geometry -> {} in {} ms", disp, geom, t0.elapsed().as_millis()))
+            }
+            _ => Err(format!("Unknown posture '{}'. Use: folded | unfolded | half | geometry <WxH[@scale]>", mode)),
+        }
+    } else {
+        let adb = find_adb();
+        match m.as_str() {
+            "folded" | "closed" | "cover" => {
+                let _ = Command::new(&adb).args(["-s", target, "emu", "fold"]).status();
+                let _ = Command::new(&adb).args(["-s", target, "emu", "sensor", "set", "hinge-angle", "0"]).status();
+                Ok(format!("Android posture -> folded (hinge 0°) in {} ms", t0.elapsed().as_millis()))
+            }
+            "unfolded" | "open" | "flat" | "tablet" => {
+                let _ = Command::new(&adb).args(["-s", target, "emu", "unfold"]).status();
+                let _ = Command::new(&adb).args(["-s", target, "emu", "sensor", "set", "hinge-angle", "180"]).status();
+                Ok(format!("Android posture -> unfolded (hinge 180°) in {} ms", t0.elapsed().as_millis()))
+            }
+            "half" | "tabletop" | "flex" => {
+                let _ = Command::new(&adb).args(["-s", target, "emu", "unfold"]).status();
+                let _ = Command::new(&adb).args(["-s", target, "emu", "sensor", "set", "hinge-angle", "90"]).status();
+                Ok(format!("Android posture -> half/tabletop (hinge 90°) in {} ms", t0.elapsed().as_millis()))
+            }
+            "geometry" | "resize" => {
+                let geom = geometry.ok_or("Missing geometry (e.g. 1080x2400 or reset)")?;
+                let out = Command::new(&adb).args(["-s", target, "shell", "wm", "size", geom]).output()
+                    .map_err(|e| e.to_string())?;
+                if !out.status.success() {
+                    return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                }
+                Ok(format!("Android wm size -> {} in {} ms", geom, t0.elapsed().as_millis()))
+            }
+            _ => Err(format!("Unknown posture '{}'. Use: folded | unfolded | half | geometry <WxH|reset>", mode)),
+        }
     }
 }

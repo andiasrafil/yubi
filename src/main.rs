@@ -52,7 +52,8 @@ fn main() {
         println!("  type   -t <TARGET> --text <TEXT>                        Type text");
         println!("  button -t <TARGET> <home|back|lock|siri|recents|enter>  Press hardware/nav button");
         println!("  describe-ui -t <TARGET> [--interactive]                 Dump UI accessibility tree with @e1 refs");
-        println!("  screenshot  -t <TARGET> [-o out.png]                    Capture PNG screenshot");
+        println!("  screenshot  -t <TARGET> [-o out.png] [--display p]      Capture PNG screenshot (auto-handles iPhone Duo)");
+        println!("  posture -t <TARGET> <folded|unfolded|half|geometry WxH> Switch foldable posture or resize display");
         println!("  map    <save|list|goto> [feature] [-t <TARGET>]         Save & replay semantic feature navigation maps");
         println!("  logs   -t <TARGET> [--app <NAME>] [--lines 40] [--all]  Fetch recent error/crash logs (lossless backup)");
         println!("  flow   -t <TARGET> <file.flow|file.yaml>                Run single E2E flow (.flow or Maestro .yaml)");
@@ -142,8 +143,21 @@ fn main() {
         "screenshot" => {
             let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
             let out = flag_val(rest, &["-o", "--out", "--path"]);
+            let disp = flag_val(rest, &["--display", "-d"]);
             let plat = detect_platform(&target, plat_flag.as_deref());
-            match diag::take_screenshot(plat, &target, out.as_deref()) {
+            match diag::take_screenshot_display(plat, &target, out.as_deref(), disp.as_deref()) {
+                Ok(m) => println!("{}", m),
+                Err(e) => die(&e),
+            }
+        }
+        "posture" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let disp = flag_val(rest, &["--display", "-d"]);
+            let pos: Vec<&String> = rest.iter().filter(|a| !a.starts_with('-') && *a != &target && disp.as_deref() != Some(a.as_str())).collect();
+            let mode = pos.first().map(|s| s.as_str()).unwrap_or_else(|| die("Usage: yubi posture -t <TARGET> <folded|unfolded|half|geometry> [WxH]"));
+            let geom = pos.get(1).map(|s| s.as_str());
+            let plat = detect_platform(&target, plat_flag.as_deref());
+            match diag::set_posture(plat, &target, mode, geom, disp.as_deref()) {
                 Ok(m) => println!("{}", m),
                 Err(e) => die(&e),
             }

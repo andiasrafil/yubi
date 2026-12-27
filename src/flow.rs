@@ -365,6 +365,9 @@ fn parse_maestro_yaml(content: &str, base_dir: &Path, depth: usize, out: &mut Ve
             out.push(format!("screenshot {}", p));
         } else if let Some(v) = item.strip_prefix("sleep:") {
             out.push(format!("sleep {}", unquote(v)));
+        } else if let Some(v) = item.strip_prefix("posture:") {
+            let p = unquote(v);
+            if !p.is_empty() { out.push(format!("posture {}", p)); }
         } else if item == "swipe:" {
             if let (Some(st), Some(en)) = (child_val("start"), child_val("end")) {
                 if let (Some((x1, y1)), Some((x2, y2))) = (parse_xy_pair(&st), parse_xy_pair(&en)) {
@@ -468,6 +471,10 @@ pub fn run_unified_flow(platform: &str, target: &str, file: &str) -> Result<(), 
             }
             "stop-app" if parts.len() >= 2 => {
                 crate::diag::terminate_app(platform, target, parts[1])?;
+            }
+            "posture" if parts.len() >= 2 => {
+                let geom = parts.get(2).copied();
+                let _ = crate::diag::set_posture(platform, target, parts[1], geom, None)?;
             }
             "wait-for-secs" if parts.len() >= 3 => {
                 let secs: u64 = parts[1].parse().unwrap_or(10);
