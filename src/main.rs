@@ -4,6 +4,7 @@ mod flow;
 mod ios;
 mod map;
 mod mcp;
+mod record;
 mod refs;
 mod slim;
 
@@ -57,7 +58,8 @@ fn main() {
         println!("  map    <save|list|goto> [feature] [-t <TARGET>]         Save & replay semantic feature navigation maps");
         println!("  logs   -t <TARGET> [--app <NAME>] [--lines 40] [--all]  Fetch recent error/crash logs (lossless backup)");
         println!("  flow   -t <TARGET> <file.flow|file.yaml>                Run single E2E flow (.flow or Maestro .yaml)");
-        println!("  test   -t <TARGET> <dir|file> [--junit out.xml]         Run batch test suite (.flow / .yaml)");
+        println!("  test   -t <TARGET> <dir|file> [--junit x] [--markdown m] [--artifacts dir]");
+        println!("  record <start|status|export out.yaml|stop> [--app id]   Record CLI/MCP actions -> deterministic .yaml");
         println!("  serve  -t <TARGET>                                      Start resident daemon (iOS HID / Android sh)");
         println!("  stop   -t <TARGET>                                      Stop resident daemon");
         println!("  slim   -t <TARGET> [--profile yubi|standard] [--off]    Sentei (剪定) simulator pruning (alias: sentei)");
@@ -70,8 +72,25 @@ fn main() {
     let plat_flag = flag_val(rest, &["--platform", "-p"]);
 
     match sub {
-        "version" | "--version" | "-v" => println!("yubi 0.4.0"),
+        "version" | "--version" | "-v" => println!("yubi 0.5.0"),
         "mcp" => mcp::serve_stdio(),
+        "record" => {
+            let action = rest.first().map(|s| s.as_str()).unwrap_or("status");
+            match action {
+                "start" => {
+                    let app = flag_val(rest, &["--app", "--app-id"]);
+                    match record::start(app.as_deref()) { Ok(m) => println!("{}", m), Err(e) => die(&e) }
+                }
+                "status" => println!("{}", record::status()),
+                "stop" => match record::stop() { Ok(m) => println!("{}", m), Err(e) => die(&e) },
+                "export" => {
+                    let out = rest.get(1).cloned().unwrap_or_else(|| "recorded_flow.yaml".into());
+                    let keep = rest.iter().any(|a| a == "--keep");
+                    match record::export_yaml(&out, keep) { Ok(m) => println!("{}", m), Err(e) => die(&e) }
+                }
+                _ => die("Usage: yubi record <start|status|export out.yaml|stop> [--app <id>]"),
+            }
+        }
         "install-app" => {
             let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
             let path = rest.iter().find(|a| !a.starts_with('-') && *a != &target).unwrap_or_else(|| die("Missing app path"));
@@ -82,7 +101,7 @@ fn main() {
             let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
             let app_id = rest.iter().find(|a| !a.starts_with('-') && *a != &target).unwrap_or_else(|| die("Missing app_id"));
             let plat = detect_platform(&target, plat_flag.as_deref());
-            match diag::launch_app(plat, &target, app_id) { Ok(m) => println!("{}", m), Err(e) => die(&e) }
+            match diag::launch_app(plat, &target, app_id) { Ok(m) => { record::log_step("launch", app_id); println!("{}", m); } Err(e) => die(&e) }
         }
         "terminate-app" => {
             let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
@@ -158,7 +177,7 @@ fn main() {
             let geom = pos.get(1).map(|s| s.as_str());
             let plat = detect_platform(&target, plat_flag.as_deref());
             match diag::set_posture(plat, &target, mode, geom, disp.as_deref()) {
-                Ok(m) => println!("{}", m),
+                Ok(m) => { record::log_step("posture", mode); println!("{}", m); }
                 Err(e) => die(&e),
             }
         }
@@ -228,7 +247,7 @@ fn main() {
             let (x, y) = if let Some(r) = ref_arg {
                 let cached = refs::load_refs(&target);
                 refs::find_by_ref(&cached, &r).unwrap_or_else(|| die(&format!("Ref '{}' not found in cache for {}", r, target)))
-            } else if let Some(id_q) = id_arg {
+            } else if let Some(ref id_q) = id_arg {
                 let mut cached = refs::load_refs(&target);
                 if refs::find_by_id(&cached, &id_q).is_none() {
                     let _ = if detect_platform(&target, plat_flag.as_deref()) == "ios" {
@@ -239,7 +258,7 @@ fn main() {
                     cached = refs::load_refs(&target);
                 }
                 refs::find_by_id(&cached, &id_q).unwrap_or_else(|| die(&format!("Element id='{}' not found", id_q)))
-            } else if let Some(lbl_q) = label_arg {
+            } else if let Some(ref lbl_q) = label_arg {
                 let mut cached = refs::load_refs(&target);
                 if refs::find_by_label(&cached, &lbl_q).is_none() {
                     let _ = if detect_platform(&target, plat_flag.as_deref()) == "ios" {
@@ -256,6 +275,9 @@ fn main() {
                 (x, y)
             };
             if rest.iter().any(|a| a == "--dry-run") {
+                if let Some(ref l) = label_arg { record::log_step("tap_label", l); }
+                else if let Some(ref id) = id_arg { record::log_step("tap_id", id); }
+                else { record::log_step("tap_xy", &format!("{:.0}, {:.0}", x, y)); }
                 println!("tap {} ({:.0}, {:.0})", target, x, y);
                 return;
             }
@@ -265,6 +287,9 @@ fn main() {
                 android::tap(&target, x, y)
             };
             if let Err(e) = res { die(&e); }
+            if let Some(ref l) = label_arg { record::log_step("tap_label", l); }
+            else if let Some(ref id) = id_arg { record::log_step("tap_id", id); }
+            else { record::log_step("tap_xy", &format!("{:.0}, {:.0}", x, y)); }
         }
         "swipe" => {
             let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
@@ -326,6 +351,7 @@ fn main() {
             let url = rest.iter().find(|a| !a.starts_with('-') && *a != &target).unwrap_or_else(|| die("Missing URL"));
             let plat = detect_platform(&target, plat_flag.as_deref());
             if let Err(e) = flow::open_url(plat, &target, url) { die(&e); }
+            record::log_step("open_url", url);
         }
         "wait-idle" => {
             let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
@@ -358,14 +384,32 @@ fn main() {
         "test" => {
             let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
             let junit = flag_val(rest, &["--junit"]);
+            let markdown = flag_val(rest, &["--markdown", "--md"]);
+            let artifacts = flag_val(rest, &["--artifacts", "--artifacts-dir"]);
             let dry_run = rest.iter().any(|a| a == "--dry-run");
             let path = rest
                 .iter()
-                .find(|a| !a.starts_with('-') && *a != &target && junit.as_deref() != Some(a.as_str()))
+                .find(|a| {
+                    !a.starts_with('-')
+                        && *a != &target
+                        && junit.as_deref() != Some(a.as_str())
+                        && markdown.as_deref() != Some(a.as_str())
+                        && artifacts.as_deref() != Some(a.as_str())
+                })
                 .cloned()
                 .unwrap_or_else(|| die("Missing test file or directory"));
             let plat = detect_platform(&target, plat_flag.as_deref());
-            if let Err(e) = flow::run_test_suite(plat, &target, &path, junit.as_deref(), dry_run) { die(&e); }
+            if let Err(e) = flow::run_test_suite(
+                plat,
+                &target,
+                &path,
+                junit.as_deref(),
+                markdown.as_deref(),
+                artifacts.as_deref(),
+                dry_run,
+            ) {
+                die(&e);
+            }
         }
         _ => die(&format!("Unknown subcommand: {}", sub)),
     }

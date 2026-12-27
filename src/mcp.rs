@@ -1,4 +1,4 @@
-use crate::{android, diag, flow, ios, map, refs, slim};
+use crate::{android, diag, flow, ios, map, record, refs, slim};
 use std::io::{self, BufRead, Write};
 
 fn json_escape(s: &str) -> String {
@@ -92,7 +92,8 @@ fn tools_schema() -> &'static str {
 {"name":"yubi_list_apps","description":"List installed 3rd-party apps on target","inputSchema":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}},
 {"name":"yubi_flow","description":"Execute a Maestro-compatible .yaml or .flow E2E script (supports scrollUntilVisible, repeat, extendedWaitUntil)","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"file":{"type":"string"}},"required":["target","file"]}},
 {"name":"yubi_clipboard","description":"Get or set device clipboard text","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"}},"required":["target"]}},
-{"name":"yubi_posture","description":"Change foldable device posture (folded, unfolded, half) or screen geometry (WxH[@scale]) for responsive UI validation","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"mode":{"type":"string"},"geometry":{"type":"string"},"display":{"type":"string"}},"required":["target","mode"]}}
+{"name":"yubi_posture","description":"Change foldable device posture (folded, unfolded, half) or screen geometry (WxH[@scale]) for responsive UI validation","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"mode":{"type":"string"},"geometry":{"type":"string"},"display":{"type":"string"}},"required":["target","mode"]}},
+{"name":"yubi_record","description":"Record agent UI actions and export as a deterministic zero-LLM Maestro .yaml flow (action: start | status | export | stop)","inputSchema":{"type":"object","properties":{"action":{"type":"string"},"app_id":{"type":"string"},"path":{"type":"string"}},"required":["action"]}}
 ]}"#
 }
 
@@ -108,22 +109,32 @@ fn handle_tool_call(req: &str) -> Result<String, String> {
             Ok(format!("iOS: {}\nAndroid:\n{}", ios_d, and_d))
         }
         "yubi_tap" => {
-            let (x, y) = if let Some(ref_id) = extract_str(req, "ref") {
+            let (x, y, rec_kind, rec_val) = if let Some(ref_id) = extract_str(req, "ref") {
                 let cached = refs::load_refs(&target);
-                refs::find_by_ref(&cached, &ref_id).ok_or_else(|| format!("Ref '{}' not found", ref_id))?
+                let (cx, cy) = refs::find_by_ref(&cached, &ref_id).ok_or_else(|| format!("Ref '{}' not found", ref_id))?;
+                let meta = cached.iter().find(|e| e.ref_id == ref_id);
+                if let Some(m) = meta {
+                    if !m.id.is_empty() { (cx, cy, "tap_id", m.id.clone()) }
+                    else if !m.label.is_empty() { (cx, cy, "tap_label", m.label.clone()) }
+                    else { (cx, cy, "tap_xy", format!("{:.0}, {:.0}", cx, cy)) }
+                } else {
+                    (cx, cy, "tap_xy", format!("{:.0}, {:.0}", cx, cy))
+                }
             } else if let Some(lbl) = extract_str(req, "label") {
                 let mut cached = refs::load_refs(&target);
                 if refs::find_by_label(&cached, &lbl).is_none() {
                     let _ = if plat == "ios" { ios::describe_ui(&target) } else { android::describe_ui(&target, true) };
                     cached = refs::load_refs(&target);
                 }
-                refs::find_by_label(&cached, &lbl).ok_or_else(|| format!("Label '{}' not found", lbl))?
+                let (cx, cy) = refs::find_by_label(&cached, &lbl).ok_or_else(|| format!("Label '{}' not found", lbl))?;
+                (cx, cy, "tap_label", lbl)
             } else {
                 let x = extract_num(req, "x").ok_or("missing x (or ref/label)")?;
                 let y = extract_num(req, "y").ok_or("missing y")?;
-                (x, y)
+                (x, y, "tap_xy", format!("{:.0}, {:.0}", x, y))
             };
             if plat == "ios" { ios::tap(&target, x, y)?; } else { android::tap(&target, x, y)?; }
+            record::log_step(rec_kind, &rec_val);
             Ok(format!("Tapped ({:.0}, {:.0}) on {}", x, y, target))
         }
         "yubi_swipe" => {
@@ -134,16 +145,19 @@ fn handle_tool_call(req: &str) -> Result<String, String> {
             let dur = extract_num(req, "duration").unwrap_or(250.0) as i32;
             if plat == "ios" { ios::swipe(&target, x1, y1, x2, y2, 10, dur)?; }
             else { android::swipe(&target, x1, y1, x2, y2, dur)?; }
+            record::log_step("swipe", &format!("{:.0},{:.0},{:.0},{:.0},{}", x1, y1, x2, y2, dur));
             Ok("Swiped".to_string())
         }
         "yubi_type" => {
             let txt = extract_str(req, "text").ok_or("missing text")?;
             if plat == "ios" { ios::type_text(&target, &txt)?; } else { android::type_text(&target, &txt)?; }
+            record::log_step("type", &txt);
             Ok(format!("Typed '{}'", txt))
         }
         "yubi_button" => {
             let btn = extract_str(req, "button").unwrap_or_else(|| "home".to_string());
             if plat == "ios" { ios::button(&target, &btn)?; } else { android::button(&target, &btn)?; }
+            record::log_step("button", &btn);
             Ok(format!("Pressed {}", btn))
         }
         "yubi_describe_ui" => {
@@ -193,7 +207,9 @@ fn handle_tool_call(req: &str) -> Result<String, String> {
         }
         "yubi_launch_app" => {
             let app_id = extract_str(req, "app_id").ok_or("missing app_id")?;
-            diag::launch_app(plat, &target, &app_id)
+            let res = diag::launch_app(plat, &target, &app_id)?;
+            record::log_step("launch", &app_id);
+            Ok(res)
         }
         "yubi_terminate_app" => {
             let app_id = extract_str(req, "app_id").ok_or("missing app_id")?;
@@ -213,7 +229,22 @@ fn handle_tool_call(req: &str) -> Result<String, String> {
             let mode = extract_str(req, "mode").ok_or("missing mode (folded|unfolded|half|geometry)")?;
             let geom = extract_str(req, "geometry");
             let disp = extract_str(req, "display");
-            diag::set_posture(plat, &target, &mode, geom.as_deref(), disp.as_deref())
+            let res = diag::set_posture(plat, &target, &mode, geom.as_deref(), disp.as_deref())?;
+            record::log_step("posture", &mode);
+            Ok(res)
+        }
+        "yubi_record" => {
+            let action = extract_str(req, "action").unwrap_or_else(|| "status".into());
+            match action.as_str() {
+                "start" => record::start(extract_str(req, "app_id").as_deref()),
+                "status" => Ok(record::status()),
+                "stop" => record::stop(),
+                "export" => {
+                    let path = extract_str(req, "path").unwrap_or_else(|| "recorded_flow.yaml".into());
+                    record::export_yaml(&path, false)
+                }
+                _ => Err(format!("Unknown yubi_record action '{}'", action)),
+            }
         }
         _ => Err(format!("Unknown tool '{}'", name)),
     }
@@ -232,7 +263,7 @@ pub fn serve_stdio() {
 
         let resp = match method.as_str() {
             "initialize" => format!(
-                r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"yubi","version":"0.4.0"}}}}}}"#,
+                r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"yubi","version":"0.5.0"}}}}}}"#,
                 id
             ),
             "notifications/initialized" => continue,

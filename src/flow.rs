@@ -574,6 +574,8 @@ pub fn run_test_suite(
     target: &str,
     path: &str,
     junit_path: Option<&str>,
+    markdown_path: Option<&str>,
+    artifacts_dir: Option<&str>,
     dry_run: bool,
 ) -> Result<(), String> {
     let p = Path::new(path);
@@ -605,9 +607,11 @@ pub fn run_test_suite(
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut junit_cases = String::new();
+    let mut md_rows = String::new();
 
     for f in &files {
         let name = Path::new(f).file_name().and_then(|s| s.to_str()).unwrap_or(f);
+        let stem = Path::new(f).file_stem().and_then(|s| s.to_str()).unwrap_or("flow");
         let t0 = Instant::now();
         let res = if dry_run {
             let mut expanded = Vec::new();
@@ -630,15 +634,45 @@ pub fn run_test_suite(
                     xml_esc(name),
                     dt_s
                 ));
+                md_rows.push_str(&format!("| `{}` | ✅ PASS | `{:.2}s` | — |\n", name, dt_s));
             }
             Err(e) => {
                 failed += 1;
                 eprintln!("FAIL  {:<36} ({:.2}s): {}", name, dt_s, e);
+                let mut artifact_note = String::new();
+                if let Some(adir) = artifacts_dir {
+                    let fdir = Path::new(adir).join(stem);
+                    if fs::create_dir_all(&fdir).is_ok() {
+                        let shot_p = fdir.join("failure.png");
+                        let log_p = fdir.join("logs.txt");
+                        let ui_p = fdir.join("ui_tree.txt");
+                        if !dry_run {
+                            let _ = crate::diag::take_screenshot(platform, target, Some(&shot_p.to_string_lossy()));
+                            if let Ok(logs) = crate::diag::fetch_logs(platform, target, None, 40, true) {
+                                let _ = fs::write(&log_p, logs);
+                            }
+                            let tree = if platform == "ios" { ios::describe_ui(target) } else { android::describe_ui(target, false) };
+                            if let Ok(t) = tree {
+                                let _ = fs::write(&ui_p, t);
+                            }
+                        }
+                        let _ = fs::write(fdir.join("error.txt"), &e);
+                        artifact_note = format!(" (artifacts: `{}`)", fdir.display());
+                        eprintln!("  ↳ saved failure bundle to {}", fdir.display());
+                    }
+                }
                 junit_cases.push_str(&format!(
                     "  <testcase name=\"{}\" time=\"{:.3}\"><failure message=\"{}\"/></testcase>\n",
                     xml_esc(name),
                     dt_s,
                     xml_esc(&e)
+                ));
+                md_rows.push_str(&format!(
+                    "| `{}` | ❌ FAIL | `{:.2}s` | {}{} |\n",
+                    name,
+                    dt_s,
+                    e.replace('|', "/").replace('\n', " "),
+                    artifact_note
                 ));
             }
         }
@@ -658,6 +692,16 @@ pub fn run_test_suite(
         );
         fs::write(jp, xml).map_err(|e| format!("Write JUnit {}: {}", jp, e))?;
         println!("JUnit report saved: {}", jp);
+    }
+
+    if let Some(mp) = markdown_path {
+        let badge = if failed == 0 { "✅ ALL PASSED" } else { "❌ FAILURES DETECTED" };
+        let md = format!(
+            "### 指 yubi E2E Report — {} ({}/{} passed in `{:.2}s`)\n\n| Flow | Status | Duration | Notes |\n|---|---|---:|---|\n{}",
+            badge, passed, files.len(), total_s, md_rows
+        );
+        fs::write(mp, md).map_err(|e| format!("Write Markdown {}: {}", mp, e))?;
+        println!("PR Markdown report saved: {}", mp);
     }
 
     if failed > 0 {
