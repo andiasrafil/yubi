@@ -33,7 +33,8 @@ One **`674 KB`** single binary built in pure Rust + a tiny Objective-C bridge (`
 | **MCP Cold Init + `tools/list`** | **`4.76 ms`** (18 tools) | — | — | `151.22 ms` (37 tools, **31.8×**) | `1,158.06 ms` (10 tools, **243×**) | — |
 | **Live iOS 27.2 `tap` (headless)** | **`51.9 ms`** (daemon) | **`306.5 ms`** (1-shot) | *Failed* (`Display info timeout`) | — | — | `6,685 ms` (**129×**) |
 | **Live iOS 27.2 `swipe` (headless)** | **`309.7 ms`** (daemon) | — | *Failed* (`Inconsistent layout`) | — | — | — |
-| **Live Android `.yaml` Flow** *(same file)* | **`1.23 s`** (`1,229 ms`) | — | *iOS only* | — | `17.34 s` (`17,338 ms`, **14.1×**) | *iOS only* |
+| **Live Android `.yaml` Flow** *(gesture flow)* | **`1.23 s`** (`1,229 ms`) | — | *iOS only* | — | `17.34 s` (`17,338 ms`, **14.1×**) | *iOS only* |
+| **Live Android `.yaml` v2** *(`extendedWaitUntil` + `repeat` + `scrollUntilVisible`)* | **`5.85 s`** (`5,845 ms`) | — | *iOS only* | — | `13.68 s` (`13,683 ms`, **2.34×**) | *iOS only* |
 
 ### 1. Live iOS Simulator (`iPhone 16`, iOS 27.2)
 
