@@ -22,7 +22,18 @@ One **`625 KB`** single binary built in pure Rust + a tiny Objective-C bridge (`
 
 ---
 
-## Benchmarks (Final `543.3 KB` Binary, Apple Silicon Mac)
+## Benchmarks (Apple Silicon Mac)
+
+### 0. Head-to-Head vs Existing Tools (Measured on Same Machine)
+
+| Metric | **`yubi`** (Rust) | **`akayubi`** (Blood) | **AXe 2.3.0** (Swift) | **`mobile-mcp`** (Node) | **Maestro** (JVM) | **XCTest** (Apple) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Disk Footprint** | **`640 KB`** | **`512 KB`** | `91.8 MB` (**147×**) | `104.3 MB` (+Node, **167×**) | `378.3 MB` (+JVM, **605×**) | Xcode |
+| **CLI Cold Startup** | **`4.55 ms`** | **`4.71 ms`** | `25.15 ms` (**5.5×**) | — | `2,694.33 ms` (**592×**) | — |
+| **MCP Cold Init + `tools/list`** | **`6.24 ms`** (12 tools) | — | — | `151.22 ms` (37 tools, **24.2×**) | `1,158.06 ms` (10 tools, **185.6×**) | — |
+| **Live iOS 27.2 `tap` (headless)** | **`51.9 ms`** (daemon) | **`306.5 ms`** (1-shot) | *Failed* (`Display info timeout`) | — | — | `6,685 ms` (**129×**) |
+| **Live iOS 27.2 `swipe` (headless)** | **`309.7 ms`** (daemon) | — | *Failed* (`Inconsistent layout`) | — | — | — |
+| **Live Android `.yaml` Flow** *(same file)* | **`1.23 s`** (`1,229 ms`) | — | *iOS only* | — | `17.34 s` (`17,338 ms`, **14.1×**) | *iOS only* |
 
 ### 1. Live iOS Simulator (`iPhone 16`, iOS 27.2)
 
