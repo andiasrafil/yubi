@@ -4,7 +4,6 @@ mod flow;
 mod ios;
 mod map;
 mod mcp;
-mod proof;
 mod refs;
 mod slim;
 
@@ -54,7 +53,6 @@ fn main() {
         println!("  button -t <TARGET> <home|back|lock|siri|recents|enter>  Press hardware/nav button");
         println!("  describe-ui -t <TARGET> [--interactive]                 Dump UI accessibility tree with @e1 refs");
         println!("  screenshot  -t <TARGET> [-o out.png]                    Capture PNG screenshot");
-        println!("  proof  -t <TARGET> [-o proof.png] [--html] [--design p] Render Figma-style redline PNG (+ hex & gaps)");
         println!("  map    <save|list|goto> [feature] [-t <TARGET>]         Save & replay semantic feature navigation maps");
         println!("  logs   -t <TARGET> [--app <NAME>] [--lines 40] [--all]  Fetch recent error/crash logs (lossless backup)");
         println!("  flow   -t <TARGET> <file.flow|file.yaml>                Run single E2E flow (.flow or Maestro .yaml)");
@@ -73,17 +71,6 @@ fn main() {
     match sub {
         "version" | "--version" | "-v" => println!("yubi 0.3.0"),
         "mcp" => mcp::serve_stdio(),
-        "proof" => {
-            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
-            let out = flag_val(rest, &["-o", "--out", "--path"]);
-            let design = flag_val(rest, &["--design", "--mockup"]);
-            let html = rest.iter().any(|a| a == "--html");
-            let plat = detect_platform(&target, plat_flag.as_deref());
-            match proof::generate_proof(plat, &target, out.as_deref(), html, design.as_deref()) {
-                Ok(m) => println!("{}", m),
-                Err(e) => die(&e),
-            }
-        }
         "map" => {
             let action = rest.first().map(|s| s.as_str()).unwrap_or("list");
             match action {
