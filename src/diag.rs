@@ -2,6 +2,17 @@ use std::fs;
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+fn simctl_cmd() -> Command {
+    const DIRECT: &str = "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl";
+    if std::path::Path::new(DIRECT).exists() {
+        Command::new(DIRECT)
+    } else {
+        let mut c = Command::new("/usr/bin/xcrun");
+        c.arg("simctl");
+        c
+    }
+}
+
 fn find_adb() -> String {
     if let Ok(home) = std::env::var("HOME") {
         let p = format!("{}/Library/Android/sdk/platform-tools/adb", home);
@@ -38,23 +49,23 @@ pub fn take_screenshot_display(
         .unwrap_or_else(|| format!("/tmp/yubi-shot-{}-{}.png", safe_name(target), ts));
 
     if platform == "ios" {
-        let mut args = vec!["simctl".to_string(), "io".to_string(), target.to_string(), "screenshot".to_string()];
+        let mut args = vec!["io".to_string(), target.to_string(), "screenshot".to_string()];
         if let Some(d) = display {
             args.push(format!("--display={}", d));
         }
         args.push(path.clone());
-        let mut out = Command::new("/usr/bin/xcrun")
+        let mut out = simctl_cmd()
             .args(&args)
             .output()
-            .map_err(|e| format!("Failed running xcrun simctl io: {}", e))?;
+            .map_err(|e| format!("Failed running simctl io: {}", e))?;
         // Auto-fallback for dual-display iPhone Duo when no default display port exists
         if !out.status.success() && display.is_none() {
             let err_s = String::from_utf8_lossy(&out.stderr);
             if err_s.contains("default") && err_s.contains("display") {
-                out = Command::new("/usr/bin/xcrun")
-                    .args(["simctl", "io", target, "screenshot", "--display=primary", &path])
+                out = simctl_cmd()
+                    .args(["io", target, "screenshot", "--display=primary", &path])
                     .output()
-                    .map_err(|e| format!("Failed running xcrun simctl io: {}", e))?;
+                    .map_err(|e| format!("Failed running simctl io: {}", e))?;
             }
         }
         if !out.status.success() {
@@ -64,17 +75,10 @@ pub fn take_screenshot_display(
             ));
         }
     } else {
-        let out = Command::new(find_adb())
-            .args(["-s", target, "exec-out", "screencap", "-p"])
-            .output()
-            .map_err(|e| format!("Failed running adb screencap: {}", e))?;
-        if !out.status.success() || out.stdout.is_empty() {
-            return Err(format!(
-                "adb screencap failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+        let bytes = crate::android::screenshot(target, &path)?;
+        if bytes.is_empty() {
+            return Err("adb screencap returned empty PNG".to_string());
         }
-        fs::write(&path, &out.stdout).map_err(|e| format!("Failed writing {}: {}", path, e))?;
     }
 
     let size_kb = fs::metadata(&path).map(|m| m.len() / 1024).unwrap_or(0);
@@ -135,30 +139,12 @@ pub fn fetch_logs(
         }
         String::from_utf8_lossy(&out.stdout).into_owned()
     } else {
-        let mut args = vec![
-            "-s".to_string(),
-            target.to_string(),
-            "logcat".to_string(),
-            "-d".to_string(),
-            "-v".to_string(),
-            "brief".to_string(),
-            "-t".to_string(),
-            "2000".to_string(),
-        ];
-        if errors_only {
-            args.push("*:E".to_string());
-        }
-        let out = Command::new(find_adb())
-            .args(&args)
-            .output()
-            .map_err(|e| format!("Failed running adb logcat: {}", e))?;
-        if !out.status.success() {
-            return Err(format!(
-                "adb logcat failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        String::from_utf8_lossy(&out.stdout).into_owned()
+        let cmd = if errors_only {
+            "logcat -d -v brief -t 2000 *:E"
+        } else {
+            "logcat -d -v brief -t 2000"
+        };
+        crate::android::shell(target, cmd)?
     };
 
     // Lossless backup: always save full raw output so the agent can inspect if needed
@@ -203,13 +189,14 @@ pub fn fetch_logs(
 
 pub fn install_app(platform: &str, target: &str, app_path: &str) -> Result<String, String> {
     let t0 = Instant::now();
-    let out = if platform == "ios" {
-        Command::new("/usr/bin/xcrun").args(["simctl", "install", target, app_path]).output()
+    if platform == "ios" {
+        crate::ios::install_app(target, app_path)?;
     } else {
-        Command::new(find_adb()).args(["-s", target, "install", "-r", app_path]).output()
-    }.map_err(|e| format!("install_app failed: {}", e))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        let out = Command::new(find_adb()).args(["-s", target, "install", "-r", app_path]).output()
+            .map_err(|e| format!("install_app failed: {}", e))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
     }
     Ok(format!("Installed {} on {} in {} ms", app_path, target, t0.elapsed().as_millis()))
 }
@@ -217,11 +204,7 @@ pub fn install_app(platform: &str, target: &str, app_path: &str) -> Result<Strin
 pub fn launch_app(platform: &str, target: &str, app_id: &str) -> Result<String, String> {
     let t0 = Instant::now();
     if platform == "ios" {
-        let out = Command::new("/usr/bin/xcrun").args(["simctl", "launch", target, app_id]).output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-        }
+        crate::ios::launch_app(target, app_id)?;
     } else {
         crate::android::launch(target, app_id)?;
     }
@@ -229,45 +212,20 @@ pub fn launch_app(platform: &str, target: &str, app_id: &str) -> Result<String, 
 }
 
 pub fn terminate_app(platform: &str, target: &str, app_id: &str) -> Result<String, String> {
-    let out = if platform == "ios" {
-        Command::new("/usr/bin/xcrun").args(["simctl", "terminate", target, app_id]).output()
+    if platform == "ios" {
+        crate::ios::terminate_app(target, app_id)?;
     } else {
-        Command::new(find_adb()).args(["-s", target, "shell", "am", "force-stop", app_id]).output()
-    }.map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        crate::android::terminate_app(target, app_id)?;
     }
     Ok(format!("Terminated {} on {}", app_id, target))
 }
 
 pub fn list_apps(platform: &str, target: &str) -> Result<String, String> {
     if platform == "ios" {
-        let out = Command::new("/usr/bin/xcrun").args(["simctl", "listapps", target]).output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut ids: Vec<String> = Vec::new();
-        for line in text.lines() {
-            let t = line.trim();
-            if t.starts_with("CFBundleIdentifier = ") {
-                let id = t.trim_start_matches("CFBundleIdentifier = ").trim_end_matches(';').trim_matches('"');
-                if !id.starts_with("com.apple.") {
-                    ids.push(id.to_string());
-                }
-            }
-        }
-        ids.sort();
-        ids.dedup();
-        Ok(if ids.is_empty() { "(no 3rd-party apps installed)".into() } else { ids.join("\n") })
+        crate::ios::list_apps(target)
     } else {
-        let out = Command::new(find_adb()).args(["-s", target, "shell", "pm", "list", "packages", "-3"]).output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-        }
-        let pkgs: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        let out = crate::android::shell_fast(target, "cmd package list packages -3")?;
+        let pkgs: Vec<String> = out
             .lines()
             .filter_map(|l| l.trim().strip_prefix("package:").map(|s| s.to_string()))
             .collect();
@@ -295,16 +253,12 @@ pub fn clipboard(platform: &str, target: &str, set_text: Option<&str>) -> Result
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         }
     } else if let Some(txt) = set_text {
-        let _ = Command::new(find_adb())
-            .args(["-s", target, "shell", "cmd", "clipboard", "set", "text", txt])
-            .status();
+        let safe = txt.replace('\'', "'\\''");
+        let _ = crate::android::shell_fast(target, &format!("cmd clipboard set text '{}'", safe));
         Ok(format!("Clipboard set ({} bytes)", txt.len()))
     } else {
-        let out = Command::new(find_adb())
-            .args(["-s", target, "shell", "cmd", "clipboard", "get"])
-            .output()
-            .map_err(|e| e.to_string())?;
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        let out = crate::android::shell_fast(target, "cmd clipboard get")?;
+        Ok(out.trim().to_string())
     }
 }
 
@@ -361,30 +315,34 @@ pub fn set_posture(
             _ => Err(format!("Unknown posture '{}'. Use: folded | unfolded | half | geometry <WxH[@scale]>", mode)),
         }
     } else {
-        let adb = find_adb();
         match m.as_str() {
             "folded" | "closed" | "cover" => {
-                let _ = Command::new(&adb).args(["-s", target, "emu", "fold"]).status();
-                let _ = Command::new(&adb).args(["-s", target, "emu", "sensor", "set", "hinge-angle", "0"]).status();
+                if !crate::android::posture_fast(target, "folded") {
+                    let adb = find_adb();
+                    let _ = Command::new(&adb).args(["-s", target, "emu", "fold"]).status();
+                    let _ = Command::new(&adb).args(["-s", target, "emu", "sensor", "set", "hinge-angle", "0"]).status();
+                }
                 Ok(format!("Android posture -> folded (hinge 0°) in {} ms", t0.elapsed().as_millis()))
             }
             "unfolded" | "open" | "flat" | "tablet" => {
-                let _ = Command::new(&adb).args(["-s", target, "emu", "unfold"]).status();
-                let _ = Command::new(&adb).args(["-s", target, "emu", "sensor", "set", "hinge-angle", "180"]).status();
+                if !crate::android::posture_fast(target, "unfolded") {
+                    let adb = find_adb();
+                    let _ = Command::new(&adb).args(["-s", target, "emu", "unfold"]).status();
+                    let _ = Command::new(&adb).args(["-s", target, "emu", "sensor", "set", "hinge-angle", "180"]).status();
+                }
                 Ok(format!("Android posture -> unfolded (hinge 180°) in {} ms", t0.elapsed().as_millis()))
             }
             "half" | "tabletop" | "flex" => {
-                let _ = Command::new(&adb).args(["-s", target, "emu", "unfold"]).status();
-                let _ = Command::new(&adb).args(["-s", target, "emu", "sensor", "set", "hinge-angle", "90"]).status();
+                if !crate::android::posture_fast(target, "half") {
+                    let adb = find_adb();
+                    let _ = Command::new(&adb).args(["-s", target, "emu", "unfold"]).status();
+                    let _ = Command::new(&adb).args(["-s", target, "emu", "sensor", "set", "hinge-angle", "90"]).status();
+                }
                 Ok(format!("Android posture -> half/tabletop (hinge 90°) in {} ms", t0.elapsed().as_millis()))
             }
             "geometry" | "resize" => {
                 let geom = geometry.ok_or("Missing geometry (e.g. 1080x2400 or reset)")?;
-                let out = Command::new(&adb).args(["-s", target, "shell", "wm", "size", geom]).output()
-                    .map_err(|e| e.to_string())?;
-                if !out.status.success() {
-                    return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-                }
+                let _ = crate::android::shell_fast(target, &format!("wm size {}", geom))?;
                 Ok(format!("Android wm size -> {} in {} ms", geom, t0.elapsed().as_millis()))
             }
             _ => Err(format!("Unknown posture '{}'. Use: folded | unfolded | half | geometry <WxH|reset>", mode)),

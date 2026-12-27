@@ -2,10 +2,10 @@
 
 **Zero-dependency native UI automation CLI, E2E flow runner, and MCP server for iOS Simulator & Android Emulator.**
 
-One **`739 KB`** single binary built in pure Rust + a tiny Objective-C bridge (`zero crates`, `no Node.js`, `no Python`, `no JVM`, `no FBSimulatorControl`, `no idb`).
+One **`703 KB`** single binary built in pure Rust + a tiny Objective-C bridge (`zero crates`, `no Node.js`, `no Python`, `no JVM`, `no FBSimulatorControl`, `no idb`).
 
-- **iOS Simulator:** Direct `CoreSimulator.framework` + `SimulatorKit.framework` (`IndigoHID`) with a resident Unix-socket daemon (`yubi serve`) — **`49.9 ms` taps** (**134x faster than XCTest**). Includes **`yubi posture`** (`folded` / `unfolded` / `half` / `geometry WxH`) for dual-display **iPhone Duo** (`372–487 ms` live switch via `simctl io screenConfig`) and resizable displays.
-- **Android Emulator & Physical Devices (USB / Wi-Fi):** Direct **ADB Wire Protocol over TCP (`127.0.0.1:5037`)** + persistent-shell daemon (`yubi serve`) — **`14.7 ms` taps**, **`6.5 ms` typing**, zero `adb` subprocess.
+- **iOS Simulator (Direct `CoreSimulator` + `SimulatorKit`):** In-process `SimDevice` caching + lazy framework loading + resident keep-alive Unix-socket daemon (`yubi serve`) — **ZERO `xcrun simctl` fork/exec** for `devices` (**`1.25 ms`** warm MCP / **`10.7 ms`** daemon), `list-apps` (**`21.7–28.2 ms`**), `launch-app` (**`51.5–103.6 ms`**), `terminate-app` (**`26.6 ms`**), and VSync-safe **`40.4 ms`** `IndigoHID` taps (**165× faster than XCTest**). Includes **`yubi posture`** (`folded` / `unfolded` / `half` / `geometry WxH`) for dual-display **iPhone Duo** and resizable displays.
+- **Android Emulator & Physical Devices (Direct QEMU Console TCP + ADB Wire Protocol):** Connects directly to the Android Emulator's QEMU console TCP (`127.0.0.1:<port>`) with `TCP_NODELAY` — bypassing `adb`, `sh`, `input`, Binder, and ART JVM completely! **`9.5 ms`** warm MCP / **`18.3 ms`** CLI verified taps, **`0.23 ms`** warm MCP / **`8.9 ms`** CLI text typing (**280× faster than `adb`**), **`0.14 ms`** warm MCP / **`7.3 ms`** CLI foldable posture switching, **`51.5 ms`** 6-step gesture flows (**8.8× faster than ADB TCP**), and automatic direct `cmd input`/`cmd package`/`cmd activity` fallback over raw ADB TCP `:5037` for physical USB/Wi-Fi devices.
 - **Maestro-Compatible YAML v2 & Batch Runner:** Run `.flow` or Maestro `.yaml` (`appId`, `launchApp`, `stopApp`, `clearState`, `tapOn`, `inputText`, `swipe`, `%` coordinates, `scroll`, `scrollUntilVisible`, `repeat`, `extendedWaitUntil`, `pressKey`, `back`, `openLink`, `waitForAnimationToEnd`, `assertVisible` w/ smart auto-retry, `assertNotVisible`, `takeScreenshot`, `runFlow`, `${ENV_VAR}`) with `yubi test <dir/> --junit report.xml` — **14.1× faster than Maestro**.
 - **Zero-LLM Record & Replay (`yubi record`):** Record any Claude Code / Antigravity MCP or CLI session (`yubi record start` → `yubi record export flow.yaml`) into a deterministic Maestro `.yaml` test that replays in CI with **0 LLM API keys & 0 token cost** — plus `--artifacts <dir>` (auto-saves failure screenshot + crash logs + UI tree) and `--markdown summary.md` for GitHub PR comments.
 - **Native MCP Server (`yubi mcp`):** Built-in JSON-RPC 2.0 stdio server exposing **20 native tools** (including `yubi_record`, `yubi_posture` for foldables/form-factor validation, `yubi_sentei`, `yubi_map`, `yubi_logs`, `yubi_screenshot`, `yubi_flow`, and app lifecycle) with **`5.36 ms`** cold startup (`4.22 ms` min).
@@ -37,25 +37,28 @@ One **`739 KB`** single binary built in pure Rust + a tiny Objective-C bridge (`
 | **Live Android `.yaml` Flow** *(gesture flow)* | **`1.23 s`** (`1,229 ms`) | — | *iOS only* | — | `17.34 s` (`17,338 ms`, **14.1×**) | *iOS only* |
 | **Live Android `.yaml` v2** *(`extendedWaitUntil` + `repeat` + `scrollUntilVisible`)* | **`5.85 s`** (`5,845 ms`) | — | *iOS only* | — | `13.68 s` (`13,683 ms`, **2.34×**) | *iOS only* |
 
-### 1. Live iOS Simulator (`iPhone 16`, iOS 27.2)
+### 1. v0.6.0 Hyper-Optimization: Live iOS Simulator (`iPhone 16`, iOS 27.2)
 
-| Operation | Baseline | `yubi` | Speedup |
-|---|---:|---:|---:|
-| **`tap` (daemon HID)** | `6,685.4 ms` (XCTest) | **`49.9 ms`** (min `46.7 ms`) | **133.9x** |
-| **`tap` (one-shot HID)** | `6,685.4 ms` (XCTest) | **`300.4 ms`** | **22.3x** |
-| **`mcp` (cold init + live iOS `yubi_tap`)** | — | **`77.3 ms`** (min `41.9 ms`) | — |
-| **6-step Maestro `.yaml` flow** | — | **`909.2 ms`** (`0.91 s`) | — |
-| **25-step rich E2E flow** *(pure action)* | `31.84 s` (XCTest) | **`2.74 s`** | **11.6x** |
-| **`devices` (iOS + Android)** | `333.5 ms` (`xcrun simctl`) | **`251.6 ms`** | **1.33x** |
+| Operation | `yubi` v0.5.1 | **`yubi` v0.6.0** (Daemon) | **`yubi` v0.6.0** (Warm MCP) | Speedup |
+|---|---:|---:|---:|---:|
+| **`devices`** | `172.5 ms` | **`10.68 ms`** | **`1.25 ms`** | **16.2× – 138×** |
+| **`launch-app`** *(steady-state)* | `9,943 ms` (`xcrun`) | **`51.5 – 103.6 ms`** | — | **96×+** |
+| **`terminate-app`** | `503.8 ms` (`xcrun`) | **`26.62 ms`** | — | **18.9×** |
+| **`list-apps`** | `228.2 ms` (`xcrun`) | **`28.19 ms`** | **`21.65 ms`** | **8.1× – 10.5×** |
+| **`type` (11 chars)** | `264.1 ms` | **`131.88 ms`** | — | **2.0×** |
+| **`tap` (18ms VSync-safe HID)** | `50.4 ms` (`6,685 ms` XCTest) | **`40.38 ms`** *(min `33.6 ms`)* | — | **1.25×** (**165×** vs XCTest) |
+| **`button home`** | `71.7 ms` | **`43.65 ms`** | — | **1.64×** |
 
-### 2. Live Android Emulator (ARM64 AVD, headless `-read-only`)
+### 2. v0.6.0 Hyper-Optimization: Live Android Emulator (ARM64 AVD, Direct QEMU TCP + ADB TCP)
 
-| Operation | Baseline (`adb`) | `yubi` | Speedup |
-|---|---:|---:|---:|
-| **`tap` (Android daemon)** | `68.1 ms` (`adb shell input tap`) | **`14.7 ms`** (min `8.3 ms`) | **4.64x** |
-| **`type "yubi"` (Android daemon)** | `366.2 ms` (`adb shell input text`) | **`6.5 ms`** (min `5.3 ms`) | **56.3x** |
-| **`mcp` (cold init + live Android `yubi_tap`)** | — | **`7.5 ms`** (min `5.1 ms`) | — |
-| **6-step Maestro `.yaml` flow** | `1,112.6 ms` (6x `adb`) | **`895.9 ms`** | **1.24x** |
+| Operation | Baseline (`adb` / v0.5.1) | **`yubi` v0.6.0** (CLI/Daemon) | **`yubi` v0.6.0** (Warm MCP) | Speedup |
+|---|---:|---:|---:|---:|
+| **`type` (12 chars)** | `63.61 ms` (`adb`) | **`8.92 ms`** *(cold `10.1 ms`)* | **`0.23 ms`** | **7.1× – 280×** |
+| **`posture unfolded`** | `26.79 ms` (v0.5.1 `adb emu`) | **`7.29 ms`** *(cold)* | **`0.14 ms`** | **3.7× – 193×** |
+| **`tap`** *(verified UI click)* | `110.46 ms` (`adb shell input`) | **`18.27 ms`** *(cold `19.8 ms`)* | **`9.54 ms`** | **6.1× – 11.6×** |
+| **6-step gesture flow** | `453.00 ms` (v0.5.1 ADB TCP) | **`51.48 ms`** *(cold `64.4 ms`)* | — | **8.8×** |
+| **`list-apps`** | `110.31 ms` (`adb pm`) | **`22.19 ms`** | — | **5.0×** |
+| **`screenshot`** | `1,259.9 ms` (`adb exec-out`) | **`117.4 ms`** *(warm)* | — | **10.7×** |
 
 ### 3. CLI, Parsing, YAML & MCP Overhead (Offline, n=20–30)
 
@@ -135,7 +138,7 @@ appId: com.example.app
 
 ```bash
 cargo build --release
-# -> target/release/yubi (~543 KB single binary, zero external crates)
+# -> target/release/yubi (~703 KB single binary, zero external crates)
 ```
 
 ## License

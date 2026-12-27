@@ -82,12 +82,7 @@ pub fn wait_for(platform: &str, target: &str, needle: &str, timeout_secs: u64) -
 
 pub fn open_url(platform: &str, target: &str, url: &str) -> Result<(), String> {
     if platform == "ios" {
-        let st = process::Command::new("xcrun")
-            .args(["simctl", "openurl", target, url])
-            .status()
-            .map_err(|e| e.to_string())?;
-        if !st.success() { return Err("simctl openurl failed".to_string()); }
-        Ok(())
+        ios::open_url(target, url)
     } else {
         android::open_url(target, url)
     }
@@ -164,7 +159,8 @@ fn resolve_tap_coords(platform: &str, target: &str, rest: &str) -> Result<(f64, 
         return Err(format!("label='{}' not found", lbl));
     }
     if parts.len() >= 2 {
-        let (sw, sh) = default_screen_dims(platform, target);
+        let needs_dims = parts[0].contains('%') || parts[1].contains('%');
+        let (sw, sh) = if needs_dims { default_screen_dims(platform, target) } else { (1.0, 1.0) };
         let x = resolve_coord(parts[0], sw);
         let y = resolve_coord(parts[1], sh);
         return Ok((x, y));
@@ -435,18 +431,14 @@ pub fn run_unified_flow(platform: &str, target: &str, file: &str) -> Result<(), 
         match op {
             "launch" if parts.len() >= 2 => {
                 if platform == "ios" {
-                    let st = process::Command::new("xcrun")
-                        .args(["simctl", "launch", target, parts[1]])
-                        .status()
-                        .map_err(|e| e.to_string())?;
-                    if !st.success() { return Err(format!("step {} launch failed", step)); }
+                    ios::launch_app(target, parts[1]).map_err(|e| format!("step {} launch failed: {}", step, e))?;
                 } else {
                     android::launch(target, parts[1])?;
                 }
             }
             "clear-state" if parts.len() >= 2 => {
                 if platform == "ios" {
-                    let _ = process::Command::new("xcrun").args(["simctl", "terminate", target, parts[1]]).status();
+                    let _ = ios::terminate_app(target, parts[1]);
                 } else {
                     android::clear_state(target, parts[1])?;
                 }
@@ -517,13 +509,14 @@ pub fn run_unified_flow(platform: &str, target: &str, file: &str) -> Result<(), 
                 if !found { return Err(format!("step {} scrollUntilVisible '{}' not found after 10 scrolls", step, needle)); }
             }
             "swipe" if parts.len() >= 5 => {
-                let (sw, sh) = default_screen_dims(platform, target);
+                let needs_dims = parts[1..5].iter().any(|p| p.contains('%'));
+                let (sw, sh) = if needs_dims { default_screen_dims(platform, target) } else { (1.0, 1.0) };
                 let x1 = resolve_coord(parts[1], sw);
                 let y1 = resolve_coord(parts[2], sh);
                 let x2 = resolve_coord(parts[3], sw);
                 let y2 = resolve_coord(parts[4], sh);
-                let dur = parts.get(5).and_then(|s| s.parse().ok()).unwrap_or(250);
-                if platform == "ios" { ios::swipe(target, x1, y1, x2, y2, 10, dur)?; }
+                let dur = parts.get(5).and_then(|s| s.parse().ok()).unwrap_or(200);
+                if platform == "ios" { ios::swipe(target, x1, y1, x2, y2, 8, dur)?; }
                 else { android::swipe(target, x1, y1, x2, y2, dur)?; }
             }
             "type" if line.len() > 5 => {

@@ -4,11 +4,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::raw::{c_char, c_double, c_int};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::process;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 extern "C" {
+    fn sim_prewarm(udid: *const c_char, err_out: *mut *mut c_char) -> c_int;
     fn sim_list_devices_json(err_out: *mut *mut c_char) -> *mut c_char;
     fn sim_tap(udid: *const c_char, x: c_double, y: c_double, err_out: *mut *mut c_char) -> c_int;
     fn sim_swipe(
@@ -23,6 +23,11 @@ extern "C" {
     ) -> c_int;
     fn sim_button(udid: *const c_char, key_code: c_int, err_out: *mut *mut c_char) -> c_int;
     fn sim_type(udid: *const c_char, text: *const c_char, err_out: *mut *mut c_char) -> c_int;
+    fn sim_list_apps_text(udid: *const c_char, err_out: *mut *mut c_char) -> *mut c_char;
+    fn sim_launch_app(udid: *const c_char, bundle_id: *const c_char, err_out: *mut *mut c_char) -> c_int;
+    fn sim_terminate_app(udid: *const c_char, bundle_id: *const c_char, err_out: *mut *mut c_char) -> c_int;
+    fn sim_open_url(udid: *const c_char, url: *const c_char, err_out: *mut *mut c_char) -> c_int;
+    fn sim_install_app(udid: *const c_char, app_path: *const c_char, err_out: *mut *mut c_char) -> c_int;
     fn sim_describe_ui_json(udid: *const c_char, err_out: *mut *mut c_char) -> *mut c_char;
     fn sim_free_str(p: *mut c_char);
 }
@@ -39,10 +44,9 @@ pub fn sock_path(udid: &str) -> String {
     format!("/tmp/yubi-{}.sock", udid)
 }
 
-fn try_daemon(udid: &str, line: &str) -> Option<Result<String, String>> {
-    let sp = sock_path(udid);
-    if !Path::new(&sp).exists() { return None; }
-    let mut stream = UnixStream::connect(&sp).ok()?;
+fn try_daemon_path(sp: &str, line: &str) -> Option<Result<String, String>> {
+    if !Path::new(sp).exists() { return None; }
+    let mut stream = UnixStream::connect(sp).ok()?;
     writeln!(stream, "{}", line).ok()?;
     let mut reader = BufReader::new(stream);
     let mut resp = String::new();
@@ -54,17 +58,106 @@ fn try_daemon(udid: &str, line: &str) -> Option<Result<String, String>> {
     else { Some(Ok(resp.to_string())) }
 }
 
+fn try_daemon(udid: &str, line: &str) -> Option<Result<String, String>> {
+    try_daemon_path(&sock_path(udid), line)
+}
+
+fn try_any_ios_daemon(line: &str) -> Option<Result<String, String>> {
+    let entries = fs::read_dir("/tmp").ok()?;
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let s = name.to_string_lossy();
+        if let Some(inner) = s.strip_prefix("yubi-").and_then(|x| x.strip_suffix(".sock")) {
+            if inner.len() == 36 && inner.chars().filter(|&c| c == '-').count() == 4 {
+                if let Some(res) = try_daemon_path(&ent.path().to_string_lossy(), line) {
+                    return Some(res);
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(target_os = "macos")]
-pub fn list_devices_json() -> Result<String, String> {
+pub fn list_devices_json_direct() -> Result<String, String> {
     let mut err: *mut c_char = std::ptr::null_mut();
     let ptr = unsafe { sim_list_devices_json(&mut err) };
     if ptr.is_null() { return Err(take_c_str(err)); }
     Ok(take_c_str(ptr))
 }
 
+#[cfg(target_os = "macos")]
+pub fn list_devices_json() -> Result<String, String> {
+    if let Some(Ok(j)) = try_any_ios_daemon("DEVICES") {
+        return Ok(j);
+    }
+    list_devices_json_direct()
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn list_devices_json() -> Result<String, String> {
     Ok("[]".to_string())
+}
+
+#[cfg(target_os = "macos")]
+pub fn prewarm_direct(udid: &str) -> Result<(), String> {
+    let c = CString::new(udid).map_err(|_| "invalid udid".to_string())?;
+    let mut err: *mut c_char = std::ptr::null_mut();
+    if unsafe { sim_prewarm(c.as_ptr(), &mut err) } != 0 { return Err(take_c_str(err)); }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn list_apps_direct(udid: &str) -> Result<String, String> {
+    let c = CString::new(udid).map_err(|_| "invalid udid".to_string())?;
+    let mut err: *mut c_char = std::ptr::null_mut();
+    let ptr = unsafe { sim_list_apps_text(c.as_ptr(), &mut err) };
+    if ptr.is_null() { return Err(take_c_str(err)); }
+    Ok(take_c_str(ptr))
+}
+
+#[cfg(target_os = "macos")]
+pub fn launch_app_direct(udid: &str, bundle_id: &str) -> Result<(), String> {
+    let cu = CString::new(udid).map_err(|_| "invalid udid".to_string())?;
+    let cb = CString::new(bundle_id).map_err(|_| "invalid bundle_id".to_string())?;
+    let mut err: *mut c_char = std::ptr::null_mut();
+    if unsafe { sim_launch_app(cu.as_ptr(), cb.as_ptr(), &mut err) } != 0 {
+        return Err(take_c_str(err));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn terminate_app_direct(udid: &str, bundle_id: &str) -> Result<(), String> {
+    let cu = CString::new(udid).map_err(|_| "invalid udid".to_string())?;
+    let cb = CString::new(bundle_id).map_err(|_| "invalid bundle_id".to_string())?;
+    let mut err: *mut c_char = std::ptr::null_mut();
+    if unsafe { sim_terminate_app(cu.as_ptr(), cb.as_ptr(), &mut err) } != 0 {
+        return Err(take_c_str(err));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn open_url_direct(udid: &str, url: &str) -> Result<(), String> {
+    let cu = CString::new(udid).map_err(|_| "invalid udid".to_string())?;
+    let cl = CString::new(url).map_err(|_| "invalid url".to_string())?;
+    let mut err: *mut c_char = std::ptr::null_mut();
+    if unsafe { sim_open_url(cu.as_ptr(), cl.as_ptr(), &mut err) } != 0 {
+        return Err(take_c_str(err));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn install_app_direct(udid: &str, app_path: &str) -> Result<(), String> {
+    let cu = CString::new(udid).map_err(|_| "invalid udid".to_string())?;
+    let cp = CString::new(app_path).map_err(|_| "invalid app_path".to_string())?;
+    let mut err: *mut c_char = std::ptr::null_mut();
+    if unsafe { sim_install_app(cu.as_ptr(), cp.as_ptr(), &mut err) } != 0 {
+        return Err(take_c_str(err));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -141,6 +234,33 @@ pub fn button(udid: &str, name: &str) -> Result<(), String> {
     button_direct(udid, name)
 }
 
+pub fn list_apps(udid: &str) -> Result<String, String> {
+    if let Some(res) = try_daemon(udid, "LIST_APPS") {
+        return res.map(|s| s.replace('\x1f', "\n"));
+    }
+    list_apps_direct(udid)
+}
+
+pub fn launch_app(udid: &str, bundle_id: &str) -> Result<(), String> {
+    if let Some(res) = try_daemon(udid, &format!("LAUNCH {}", bundle_id)) { return res.map(|_| ()); }
+    launch_app_direct(udid, bundle_id)
+}
+
+pub fn terminate_app(udid: &str, bundle_id: &str) -> Result<(), String> {
+    if let Some(res) = try_daemon(udid, &format!("TERMINATE {}", bundle_id)) { return res.map(|_| ()); }
+    terminate_app_direct(udid, bundle_id)
+}
+
+pub fn open_url(udid: &str, url: &str) -> Result<(), String> {
+    if let Some(res) = try_daemon(udid, &format!("OPEN_URL {}", url)) { return res.map(|_| ()); }
+    open_url_direct(udid, url)
+}
+
+pub fn install_app(udid: &str, app_path: &str) -> Result<(), String> {
+    if let Some(res) = try_daemon(udid, &format!("INSTALL {}", app_path)) { return res.map(|_| ()); }
+    install_app_direct(udid, app_path)
+}
+
 pub fn describe_ui(udid: &str) -> Result<String, String> {
     let raw = if let Some(res) = try_daemon(udid, "DESCRIBE") {
         res?
@@ -155,10 +275,28 @@ pub fn describe_ui(udid: &str) -> Result<String, String> {
     Ok(crate::refs::format_refs(&refs_list))
 }
 
+fn find_json_key(bytes: &[u8], key: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    let klen = key.len();
+    while i + klen + 3 < bytes.len() {
+        if bytes[i] == b'"'
+            && &bytes[i + 1..i + 1 + klen] == key
+            && bytes[i + 1 + klen] == b'"'
+            && bytes[i + 2 + klen] == b':'
+        {
+            return Some(i + 3 + klen);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn json_str_field(obj: &str, key: &str) -> String {
-    let needle = format!("\"{}\":\"", key);
-    let Some(pos) = obj.find(&needle) else { return String::new(); };
-    let rest = &obj[pos + needle.len()..];
+    let bytes = obj.as_bytes();
+    let Some(mut p) = find_json_key(bytes, key.as_bytes()) else { return String::new(); };
+    if p >= bytes.len() || bytes[p] != b'"' { return String::new(); }
+    p += 1;
+    let rest = &obj[p..];
     let mut out = String::new();
     let mut esc = false;
     for c in rest.chars() {
@@ -177,11 +315,16 @@ fn json_str_field(obj: &str, key: &str) -> String {
 }
 
 fn json_int_field(obj: &str, key: &str) -> i32 {
-    let needle = format!("\"{}\":", key);
-    let Some(pos) = obj.find(&needle) else { return 0; };
-    let rest = obj[pos + needle.len()..].trim_start();
-    let num: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
-    num.parse().unwrap_or(0)
+    let bytes = obj.as_bytes();
+    let Some(mut p) = find_json_key(bytes, key.as_bytes()) else { return 0; };
+    while p < bytes.len() && bytes[p] == b' ' { p += 1; }
+    let neg = if p < bytes.len() && bytes[p] == b'-' { p += 1; true } else { false };
+    let mut v: i32 = 0;
+    while p < bytes.len() && bytes[p].is_ascii_digit() {
+        v = v.wrapping_mul(10).wrapping_add((bytes[p] - b'0') as i32);
+        p += 1;
+    }
+    if neg { -v } else { v }
 }
 
 fn parse_ios_ax_json(json: &str) -> Vec<crate::refs::UiRef> {
@@ -226,57 +369,97 @@ pub fn stop_daemon(udid: &str) -> Result<String, String> {
 pub fn serve(udid: &str) -> Result<(), String> {
     let sp = sock_path(udid);
     let _ = fs::remove_file(&sp);
-    let _ = list_devices_json()?;
+    // Pre-warm CoreSimulator + SimDevice + screen points + IndigoHIDClient so 1st command is instant
+    let _ = prewarm_direct(udid);
     let listener = UnixListener::bind(&sp).map_err(|e| format!("bind {}: {}", sp, e))?;
     println!("yubi daemon ready on {}", sp);
-    for stream in listener.incoming() {
+    'accept: for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let Ok(cloned) = stream.try_clone() else { continue };
+        let mut reader = BufReader::new(cloned);
         let mut line = String::new();
-        if reader.read_line(&mut line).is_err() { continue; }
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.is_empty() { continue; }
-        match parts[0] {
-            "PING" => { let _ = writeln!(stream, "OK pong"); }
-            "STOP" => { let _ = writeln!(stream, "OK stopping"); let _ = fs::remove_file(&sp); break; }
-            "TAP" if parts.len() >= 3 => {
-                let x = parts[1].parse().unwrap_or(0.0);
-                let y = parts[2].parse().unwrap_or(0.0);
-                match tap_direct(udid, x, y) {
+        // Keep-alive loop: handles both single-command clients and pipelined multi-command clients
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.is_empty() { continue; }
+            match parts[0] {
+                "PING" => { let _ = writeln!(stream, "OK pong"); }
+                "STOP" => { let _ = writeln!(stream, "OK stopping"); let _ = fs::remove_file(&sp); break 'accept; }
+                "DEVICES" => match list_devices_json_direct() {
+                    Ok(j) => { let _ = writeln!(stream, "OK {}", j); }
+                    Err(e) => { let _ = writeln!(stream, "ERR {}", e); }
+                },
+                "LIST_APPS" => match list_apps_direct(udid) {
+                    Ok(txt) => { let _ = writeln!(stream, "OK {}", txt.replace('\n', "\x1f")); }
+                    Err(e) => { let _ = writeln!(stream, "ERR {}", e); }
+                },
+                "LAUNCH" if parts.len() >= 2 => match launch_app_direct(udid, parts[1]) {
                     Ok(()) => { let _ = writeln!(stream, "OK"); }
                     Err(e) => { let _ = writeln!(stream, "ERR {}", e); }
-                }
-            }
-            "SWIPE" if parts.len() >= 5 => {
-                let x1 = parts[1].parse().unwrap_or(0.0);
-                let y1 = parts[2].parse().unwrap_or(0.0);
-                let x2 = parts[3].parse().unwrap_or(0.0);
-                let y2 = parts[4].parse().unwrap_or(0.0);
-                let steps = parts.get(5).and_then(|s| s.parse().ok()).unwrap_or(10);
-                let dur = parts.get(6).and_then(|s| s.parse().ok()).unwrap_or(250);
-                match swipe_direct(udid, x1, y1, x2, y2, steps, dur) {
+                },
+                "TERMINATE" if parts.len() >= 2 => match terminate_app_direct(udid, parts[1]) {
                     Ok(()) => { let _ = writeln!(stream, "OK"); }
                     Err(e) => { let _ = writeln!(stream, "ERR {}", e); }
+                },
+                "OPEN_URL" if line.len() > 9 => {
+                    let url = line[9..].trim();
+                    match open_url_direct(udid, url) {
+                        Ok(()) => { let _ = writeln!(stream, "OK"); }
+                        Err(e) => { let _ = writeln!(stream, "ERR {}", e); }
+                    }
                 }
-            }
-            "TYPE" if line.len() > 5 => {
-                let txt = line[5..].trim_end_matches(['\r', '\n']);
-                match type_direct(udid, txt) {
-                    Ok(()) => { let _ = writeln!(stream, "OK"); }
+                "INSTALL" if line.len() > 8 => {
+                    let p = line[8..].trim();
+                    match install_app_direct(udid, p) {
+                        Ok(()) => { let _ = writeln!(stream, "OK"); }
+                        Err(e) => { let _ = writeln!(stream, "ERR {}", e); }
+                    }
+                }
+                "TAP" if parts.len() >= 3 => {
+                    let x = parts[1].parse().unwrap_or(0.0);
+                    let y = parts[2].parse().unwrap_or(0.0);
+                    match tap_direct(udid, x, y) {
+                        Ok(()) => { let _ = writeln!(stream, "OK"); }
+                        Err(e) => { let _ = writeln!(stream, "ERR {}", e); }
+                    }
+                }
+                "SWIPE" if parts.len() >= 5 => {
+                    let x1 = parts[1].parse().unwrap_or(0.0);
+                    let y1 = parts[2].parse().unwrap_or(0.0);
+                    let x2 = parts[3].parse().unwrap_or(0.0);
+                    let y2 = parts[4].parse().unwrap_or(0.0);
+                    let steps = parts.get(5).and_then(|s| s.parse().ok()).unwrap_or(8);
+                    let dur = parts.get(6).and_then(|s| s.parse().ok()).unwrap_or(180);
+                    match swipe_direct(udid, x1, y1, x2, y2, steps, dur) {
+                        Ok(()) => { let _ = writeln!(stream, "OK"); }
+                        Err(e) => { let _ = writeln!(stream, "ERR {}", e); }
+                    }
+                }
+                "TYPE" if line.len() > 5 => {
+                    let txt = line[5..].trim_end_matches(['\r', '\n']);
+                    match type_direct(udid, txt) {
+                        Ok(()) => { let _ = writeln!(stream, "OK"); }
+                        Err(e) => { let _ = writeln!(stream, "ERR {}", e); }
+                    }
+                }
+                "BUTTON" if parts.len() >= 2 => {
+                    match button_direct(udid, parts[1]) {
+                        Ok(()) => { let _ = writeln!(stream, "OK"); }
+                        Err(e) => { let _ = writeln!(stream, "ERR {}", e); }
+                    }
+                }
+                "DESCRIBE" => match describe_direct(udid) {
+                    Ok(j) => { let _ = writeln!(stream, "OK {}", j); }
                     Err(e) => { let _ = writeln!(stream, "ERR {}", e); }
-                }
+                },
+                _ => { let _ = writeln!(stream, "ERR unknown command"); }
             }
-            "BUTTON" if parts.len() >= 2 => {
-                match button_direct(udid, parts[1]) {
-                    Ok(()) => { let _ = writeln!(stream, "OK"); }
-                    Err(e) => { let _ = writeln!(stream, "ERR {}", e); }
-                }
-            }
-            "DESCRIBE" => match describe_direct(udid) {
-                Ok(j) => { let _ = writeln!(stream, "OK {}", j); }
-                Err(e) => { let _ = writeln!(stream, "ERR {}", e); }
-            },
-            _ => { let _ = writeln!(stream, "ERR unknown command"); }
+            let _ = stream.flush();
         }
     }
     Ok(())
@@ -294,11 +477,7 @@ pub fn run_flow(udid: &str, file: &str) -> Result<(), String> {
         let parts: Vec<&str> = line.split_whitespace().collect();
         match parts[0] {
             "launch" if parts.len() >= 2 => {
-                let st = process::Command::new("xcrun")
-                    .args(["simctl", "launch", udid, parts[1]])
-                    .status()
-                    .map_err(|e| e.to_string())?;
-                if !st.success() { return Err(format!("step {} launch failed", step_no)); }
+                launch_app_direct(udid, parts[1]).map_err(|e| format!("step {} launch failed: {}", step_no, e))?;
             }
             "sleep" if parts.len() >= 2 => {
                 let ms: u64 = parts[1].parse().unwrap_or(300);

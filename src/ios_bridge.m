@@ -27,23 +27,51 @@ enum {
     INDIGO_KEY_UP          = 2,
 };
 
-// MARK: - Global cached handles (makes daemon mode zero-overhead after first call)
+// MARK: - Global cached handles (makes daemon & MCP mode zero-overhead after first call)
 
-static BOOL g_loaded = NO;
+static BOOL g_csLoaded = NO;
+static BOOL g_hidLoaded = NO;
+static BOOL g_axLoaded = NO;
 static IndigoMouseFn g_indigoMouse = NULL;
 static IndigoButtonFn g_indigoButton = NULL;
 static IndigoKeyboardFn g_indigoKeyboard = NULL;
 static id g_serviceContext = nil;
+static id g_deviceSet = nil;
+static NSMutableDictionary<NSString *, id> *g_devices = nil;
+static NSMutableDictionary<NSString *, NSValue *> *g_ptsCache = nil;
 static NSMutableDictionary<NSString *, id> *g_hidClients = nil;
 
-static BOOL ensure_frameworks(char **err_out) {
-    if (g_loaded) return YES;
+static BOOL ensure_core_simulator(char **err_out) {
+    if (g_csLoaded) return YES;
 
     void *cs = dlopen("/Library/Developer/PrivateFrameworks/CoreSimulator.framework/CoreSimulator", RTLD_NOW);
     if (!cs) {
         if (err_out) *err_out = strdup("Failed to dlopen CoreSimulator.framework");
         return NO;
     }
+
+    Class ctxCls = objc_getClass("SimServiceContext");
+    NSError *err = nil;
+    SEL sharedSel = sel_registerName("sharedServiceContextForDeveloperDir:error:");
+    g_serviceContext = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(
+        (id)ctxCls, sharedSel, @"/Applications/Xcode.app/Contents/Developer", &err
+    );
+    if (!g_serviceContext) {
+        NSString *msg = err ? err.localizedDescription : @"SimServiceContext init failed";
+        if (err_out) *err_out = strdup(msg.UTF8String);
+        return NO;
+    }
+
+    g_devices = [NSMutableDictionary dictionary];
+    g_ptsCache = [NSMutableDictionary dictionary];
+    g_hidClients = [NSMutableDictionary dictionary];
+    g_csLoaded = YES;
+    return YES;
+}
+
+static BOOL ensure_hid(char **err_out) {
+    if (!ensure_core_simulator(err_out)) return NO;
+    if (g_hidLoaded) return YES;
 
     const char *sk_paths[] = {
         "/Applications/Xcode.app/Contents/SharedFrameworks/SimulatorKit.framework/SimulatorKit",
@@ -60,8 +88,6 @@ static BOOL ensure_frameworks(char **err_out) {
         return NO;
     }
 
-    dlopen("/System/Library/PrivateFrameworks/AccessibilityPlatformTranslation.framework/AccessibilityPlatformTranslation", RTLD_NOW);
-
     g_indigoMouse = (IndigoMouseFn)dlsym(sk, "IndigoHIDMessageForMouseNSEvent");
     g_indigoButton = (IndigoButtonFn)dlsym(sk, "IndigoHIDMessageForButton");
     g_indigoKeyboard = (IndigoKeyboardFn)dlsym(sk, "IndigoHIDMessageForKeyboardArbitrary");
@@ -70,24 +96,20 @@ static BOOL ensure_frameworks(char **err_out) {
         return NO;
     }
 
-    Class ctxCls = objc_getClass("SimServiceContext");
-    NSError *err = nil;
-    SEL sharedSel = sel_registerName("sharedServiceContextForDeveloperDir:error:");
-    g_serviceContext = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(
-        (id)ctxCls, sharedSel, @"/Applications/Xcode.app/Contents/Developer", &err
-    );
-    if (!g_serviceContext) {
-        NSString *msg = err ? err.localizedDescription : @"SimServiceContext init failed";
-        if (err_out) *err_out = strdup(msg.UTF8String);
-        return NO;
-    }
+    g_hidLoaded = YES;
+    return YES;
+}
 
-    g_hidClients = [NSMutableDictionary dictionary];
-    g_loaded = YES;
+static BOOL ensure_ax(char **err_out) {
+    if (!ensure_core_simulator(err_out)) return NO;
+    if (g_axLoaded) return YES;
+    dlopen("/System/Library/PrivateFrameworks/AccessibilityPlatformTranslation.framework/AccessibilityPlatformTranslation", RTLD_NOW);
+    g_axLoaded = YES;
     return YES;
 }
 
 static id get_device_set(char **err_out) {
+    if (g_deviceSet) return g_deviceSet;
     NSError *err = nil;
     SEL setSel = sel_registerName("defaultDeviceSetWithError:");
     id deviceSet = ((id (*)(id, SEL, NSError **))objc_msgSend)(g_serviceContext, setSel, &err);
@@ -95,21 +117,39 @@ static id get_device_set(char **err_out) {
         NSString *msg = err ? err.localizedDescription : @"defaultDeviceSetWithError failed";
         *err_out = strdup(msg.UTF8String);
     }
+    g_deviceSet = deviceSet;
     return deviceSet;
 }
 
 static id find_device(const char *udid_c, char **err_out) {
+    NSString *key = [NSString stringWithUTF8String:udid_c];
+    id cached = g_devices[key];
+    if (cached) return cached;
+
     id deviceSet = get_device_set(err_out);
     if (!deviceSet) return nil;
 
     SEL mapSel = sel_registerName("devicesByUDID");
     NSDictionary *byUDID = ((id (*)(id, SEL))objc_msgSend)(deviceSet, mapSel);
-    NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:[NSString stringWithUTF8String:udid_c]];
+    NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:key];
     id device = uuid ? byUDID[uuid] : nil;
-    if (!device && err_out) {
-        NSString *msg = [NSString stringWithFormat:@"Simulator UDID not found: %s", udid_c];
-        *err_out = strdup(msg.UTF8String);
+    if (!device) {
+        // Refresh deviceSet once in case a simulator was newly cloned/created
+        g_deviceSet = nil;
+        deviceSet = get_device_set(err_out);
+        if (deviceSet) {
+            byUDID = ((id (*)(id, SEL))objc_msgSend)(deviceSet, mapSel);
+            device = uuid ? byUDID[uuid] : nil;
+        }
     }
+    if (!device) {
+        if (err_out) {
+            NSString *msg = [NSString stringWithFormat:@"Simulator UDID not found: %s", udid_c];
+            *err_out = strdup(msg.UTF8String);
+        }
+        return nil;
+    }
+    g_devices[key] = device;
     return device;
 }
 
@@ -121,6 +161,15 @@ static CGSize get_device_screen_points(id device) {
     if (scale <= 0.0f) scale = 3.0f;
     if (px.width <= 0.0 || px.height <= 0.0) return CGSizeMake(393.0, 852.0);
     return CGSizeMake(px.width / (double)scale, px.height / (double)scale);
+}
+
+static CGSize get_cached_screen_points(const char *udid_c, id device) {
+    NSString *key = [NSString stringWithUTF8String:udid_c];
+    NSValue *v = g_ptsCache[key];
+    if (v) return v.sizeValue;
+    CGSize pts = get_device_screen_points(device);
+    g_ptsCache[key] = [NSValue valueWithSize:pts];
+    return pts;
 }
 
 static id get_hid_client(const char *udid_c, id device, char **err_out) {
@@ -147,6 +196,20 @@ static id get_hid_client(const char *udid_c, id device, char **err_out) {
     }
     g_hidClients[key] = client;
     return client;
+}
+
+static BOOL send_hid_message_async(id client, void *msg, char **err_out) {
+    if (!msg) {
+        if (err_out) *err_out = strdup("IndigoHIDMessage returned NULL");
+        return NO;
+    }
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    SEL sendSel = sel_registerName("sendWithMessage:freeWhenDone:completionQueue:completion:");
+    void (^completion)(NSError *) = ^(NSError *e) { (void)e; };
+    ((void (*)(id, SEL, void *, BOOL, dispatch_queue_t, id))objc_msgSend)(
+        client, sendSel, msg, YES, q, completion
+    );
+    return YES;
 }
 
 static BOOL send_hid_message_sync(id client, void *msg, char **err_out) {
@@ -291,21 +354,33 @@ static void collect_ax_element(id elem, NSMutableArray *out, int depth) {
 
 // MARK: - Exported C ABI for Rust
 
+int sim_prewarm(const char *udid, char **err_out) {
+    @autoreleasepool {
+        if (!ensure_hid(err_out)) return -1;
+        id device = find_device(udid, err_out);
+        if (!device) return -1;
+        (void)get_cached_screen_points(udid, device);
+        id client = get_hid_client(udid, device, err_out);
+        return client ? 0 : -1;
+    }
+}
+
 char *sim_list_devices_json(char **err_out) {
     @autoreleasepool {
-        if (!ensure_frameworks(err_out)) return NULL;
+        if (!ensure_core_simulator(err_out)) return NULL;
         id deviceSet = get_device_set(err_out);
         if (!deviceSet) return NULL;
 
         NSArray *devices = ((id (*)(id, SEL))objc_msgSend)(deviceSet, sel_registerName("devices"));
-        NSMutableArray *out = [NSMutableArray array];
+        NSMutableArray *out = [NSMutableArray arrayWithCapacity:devices.count];
         for (id dev in devices) {
             NSUUID *udid = ((id (*)(id, SEL))objc_msgSend)(dev, sel_registerName("UDID"));
             NSString *name = ((id (*)(id, SEL))objc_msgSend)(dev, sel_registerName("name"));
             NSString *stateStr = ((id (*)(id, SEL))objc_msgSend)(dev, sel_registerName("stateString"));
-            CGSize pts = get_device_screen_points(dev);
+            NSString *udidStr = udid ? udid.UUIDString : @"";
+            CGSize pts = udidStr.length > 0 ? get_cached_screen_points(udidStr.UTF8String, dev) : get_device_screen_points(dev);
             [out addObject:@{
-                @"udid": udid ? udid.UUIDString : @"",
+                @"udid": udidStr,
                 @"name": name ?: @"",
                 @"state": stateStr ?: @"",
                 @"width": @((int)pts.width),
@@ -320,19 +395,19 @@ char *sim_list_devices_json(char **err_out) {
 
 int sim_tap(const char *udid, double x, double y, char **err_out) {
     @autoreleasepool {
-        if (!ensure_frameworks(err_out)) return -1;
+        if (!ensure_hid(err_out)) return -1;
         id device = find_device(udid, err_out);
         if (!device) return -1;
         id client = get_hid_client(udid, device, err_out);
         if (!client) return -1;
 
-        CGSize pts = get_device_screen_points(device);
+        CGSize pts = get_cached_screen_points(udid, device);
         CGPoint pt = CGPointMake(x, y);
 
         void *downMsg = g_indigoMouse(&pt, NULL, INDIGO_TARGET_HARDWARE, INDIGO_TOUCH_DOWN, 0, pts.width, pts.height, pts.height);
         if (!send_hid_message_sync(client, downMsg, err_out)) return -1;
 
-        usleep(25000); // 25ms natural tap press
+        usleep(18000); // > 16.67ms (1 VSync frame) so UIKit reliably registers touch down + up
 
         void *upMsg = g_indigoMouse(&pt, NULL, INDIGO_TARGET_HARDWARE, INDIGO_TOUCH_UP, 0, pts.width, pts.height, pts.height);
         if (!send_hid_message_sync(client, upMsg, err_out)) return -1;
@@ -343,22 +418,22 @@ int sim_tap(const char *udid, double x, double y, char **err_out) {
 
 int sim_swipe(const char *udid, double x1, double y1, double x2, double y2, int steps, int duration_ms, char **err_out) {
     @autoreleasepool {
-        if (!ensure_frameworks(err_out)) return -1;
+        if (!ensure_hid(err_out)) return -1;
         id device = find_device(udid, err_out);
         if (!device) return -1;
         id client = get_hid_client(udid, device, err_out);
         if (!client) return -1;
 
-        if (steps < 2) steps = 10;
-        if (duration_ms < 200) duration_ms = 250;
-        CGSize pts = get_device_screen_points(device);
+        if (steps < 2) steps = 8;
+        if (duration_ms < 160) duration_ms = 200;
+        CGSize pts = get_cached_screen_points(udid, device);
 
         CGPoint pStart = CGPointMake(x1, y1);
         void *downMsg = g_indigoMouse(&pStart, NULL, INDIGO_TARGET_HARDWARE, INDIGO_TOUCH_DOWN, 0, pts.width, pts.height, pts.height);
         if (!send_hid_message_sync(client, downMsg, err_out)) return -1;
 
         useconds_t step_us = (useconds_t)((duration_ms * 1000) / steps);
-        if (step_us < 20000) step_us = 20000; // >= 20ms to clear IndigoHID's 16ms drag throttle
+        if (step_us < 18000) step_us = 18000;
         for (int i = 1; i <= steps; i++) {
             usleep(step_us);
             double t = (double)i / (double)steps;
@@ -368,7 +443,7 @@ int sim_swipe(const char *udid, double x1, double y1, double x2, double y2, int 
             if (!send_hid_message_sync(client, dragMsg, err_out)) return -1;
         }
 
-        usleep(20000);
+        usleep(18000);
         CGPoint pEnd = CGPointMake(x2, y2);
         void *upMsg = g_indigoMouse(&pEnd, NULL, INDIGO_TARGET_HARDWARE, INDIGO_TOUCH_UP, 0, pts.width, pts.height, pts.height);
         if (!send_hid_message_sync(client, upMsg, err_out)) return -1;
@@ -378,7 +453,7 @@ int sim_swipe(const char *udid, double x1, double y1, double x2, double y2, int 
 
 int sim_button(const char *udid, int key_code, char **err_out) {
     @autoreleasepool {
-        if (!ensure_frameworks(err_out)) return -1;
+        if (!ensure_hid(err_out)) return -1;
         if (!g_indigoButton) {
             if (err_out) *err_out = strdup("IndigoHIDMessageForButton symbol not found");
             return -1;
@@ -390,7 +465,7 @@ int sim_button(const char *udid, int key_code, char **err_out) {
 
         void *downMsg = g_indigoButton(key_code, 1, INDIGO_TARGET_HARDWARE);
         if (!send_hid_message_sync(client, downMsg, err_out)) return -1;
-        usleep(50000);
+        usleep(25000);
         void *upMsg = g_indigoButton(key_code, 2, INDIGO_TARGET_HARDWARE);
         if (!send_hid_message_sync(client, upMsg, err_out)) return -1;
         return 0;
@@ -432,7 +507,7 @@ static uint32_t ascii_to_usb_hid(char c, BOOL *need_shift) {
 
 int sim_type(const char *udid, const char *text, char **err_out) {
     @autoreleasepool {
-        if (!ensure_frameworks(err_out)) return -1;
+        if (!ensure_hid(err_out)) return -1;
         if (!g_indigoKeyboard) {
             if (err_out) *err_out = strdup("IndigoHIDMessageForKeyboardArbitrary not found");
             return -1;
@@ -442,24 +517,143 @@ int sim_type(const char *udid, const char *text, char **err_out) {
         id client = get_hid_client(udid, device, err_out);
         if (!client) return -1;
 
-        for (size_t i = 0; text[i] != '\0'; i++) {
+        size_t len = strlen(text);
+        for (size_t i = 0; i < len; i++) {
             BOOL shift = NO;
             uint32_t code = ascii_to_usb_hid(text[i], &shift);
             if (code == 0) continue;
+            BOOL isLast = (i + 1 == len);
             if (shift) {
                 void *sd = g_indigoKeyboard(0xE1, INDIGO_KEY_DOWN);
-                if (!send_hid_message_sync(client, sd, err_out)) return -1;
+                if (!send_hid_message_async(client, sd, err_out)) return -1;
             }
             void *kd = g_indigoKeyboard(code, INDIGO_KEY_DOWN);
-            if (!send_hid_message_sync(client, kd, err_out)) return -1;
-            usleep(8000);
+            if (!send_hid_message_async(client, kd, err_out)) return -1;
+            usleep(4000);
             void *ku = g_indigoKeyboard(code, INDIGO_KEY_UP);
-            if (!send_hid_message_sync(client, ku, err_out)) return -1;
+            if (isLast && !shift) {
+                if (!send_hid_message_sync(client, ku, err_out)) return -1;
+            } else {
+                if (!send_hid_message_async(client, ku, err_out)) return -1;
+            }
             if (shift) {
                 void *su = g_indigoKeyboard(0xE1, INDIGO_KEY_UP);
-                if (!send_hid_message_sync(client, su, err_out)) return -1;
+                if (isLast) {
+                    if (!send_hid_message_sync(client, su, err_out)) return -1;
+                } else {
+                    if (!send_hid_message_async(client, su, err_out)) return -1;
+                }
             }
-            usleep(8000);
+            if (!isLast) usleep(4000);
+        }
+        return 0;
+    }
+}
+
+// MARK: - Direct CoreSimulator App Lifecycle & URL (ZERO xcrun simctl fork/exec!)
+
+char *sim_list_apps_text(const char *udid, char **err_out) {
+    @autoreleasepool {
+        if (!ensure_core_simulator(err_out)) return NULL;
+        id device = find_device(udid, err_out);
+        if (!device) return NULL;
+
+        NSError *err = nil;
+        SEL sel = sel_registerName("installedAppsWithError:");
+        NSDictionary *apps = ((id (*)(id, SEL, NSError **))objc_msgSend)(device, sel, &err);
+        if (!apps) {
+            NSString *msg = err ? err.localizedDescription : @"installedAppsWithError failed";
+            if (err_out) *err_out = strdup(msg.UTF8String);
+            return NULL;
+        }
+        NSMutableArray<NSString *> *ids = [NSMutableArray array];
+        for (id k in apps) {
+            if ([k isKindOfClass:[NSString class]]) {
+                NSString *bid = (NSString *)k;
+                if (![bid hasPrefix:@"com.apple."]) {
+                    [ids addObject:bid];
+                }
+            }
+        }
+        [ids sortUsingSelector:@selector(compare:)];
+        NSString *joined = ids.count > 0 ? [ids componentsJoinedByString:@"\n"] : @"(no 3rd-party apps installed)";
+        return strdup(joined.UTF8String);
+    }
+}
+
+int sim_launch_app(const char *udid, const char *bundle_id, char **err_out) {
+    @autoreleasepool {
+        if (!ensure_core_simulator(err_out)) return -1;
+        id device = find_device(udid, err_out);
+        if (!device) return -1;
+
+        NSString *bid = [NSString stringWithUTF8String:bundle_id];
+        NSError *err = nil;
+        SEL sel = sel_registerName("launchApplicationWithID:options:error:");
+        pid_t pid = ((pid_t (*)(id, SEL, id, id, NSError **))objc_msgSend)(device, sel, bid, @{}, &err);
+        if (pid <= 0 && err) {
+            if (err_out) *err_out = strdup(err.localizedDescription.UTF8String);
+            return -1;
+        }
+        return 0;
+    }
+}
+
+int sim_terminate_app(const char *udid, const char *bundle_id, char **err_out) {
+    @autoreleasepool {
+        if (!ensure_core_simulator(err_out)) return -1;
+        id device = find_device(udid, err_out);
+        if (!device) return -1;
+
+        NSString *bid = [NSString stringWithUTF8String:bundle_id];
+        NSError *err = nil;
+        SEL sel = sel_registerName("terminateApplicationWithID:error:");
+        BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(device, sel, bid, &err);
+        if (!ok && err) {
+            if (err_out) *err_out = strdup(err.localizedDescription.UTF8String);
+            return -1;
+        }
+        return 0;
+    }
+}
+
+int sim_open_url(const char *udid, const char *url_c, char **err_out) {
+    @autoreleasepool {
+        if (!ensure_core_simulator(err_out)) return -1;
+        id device = find_device(udid, err_out);
+        if (!device) return -1;
+
+        NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:url_c]];
+        if (!url) {
+            if (err_out) *err_out = strdup("Invalid URL");
+            return -1;
+        }
+        NSError *err = nil;
+        SEL sel = sel_registerName("openURL:error:");
+        BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(device, sel, url, &err);
+        if (!ok) {
+            NSString *msg = err ? err.localizedDescription : @"openURL failed";
+            if (err_out) *err_out = strdup(msg.UTF8String);
+            return -1;
+        }
+        return 0;
+    }
+}
+
+int sim_install_app(const char *udid, const char *app_path_c, char **err_out) {
+    @autoreleasepool {
+        if (!ensure_core_simulator(err_out)) return -1;
+        id device = find_device(udid, err_out);
+        if (!device) return -1;
+
+        NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:app_path_c]];
+        NSError *err = nil;
+        SEL sel = sel_registerName("installApplication:withOptions:error:");
+        BOOL ok = ((BOOL (*)(id, SEL, id, id, NSError **))objc_msgSend)(device, sel, url, @{}, &err);
+        if (!ok) {
+            NSString *msg = err ? err.localizedDescription : @"installApplication failed";
+            if (err_out) *err_out = strdup(msg.UTF8String);
+            return -1;
         }
         return 0;
     }
@@ -607,7 +801,7 @@ static void collect_axui_from_simulator(NSString *devName, CGSize pts, NSMutable
 
 char *sim_describe_ui_json(const char *udid, char **err_out) {
     @autoreleasepool {
-        if (!ensure_frameworks(err_out)) return NULL;
+        if (!ensure_ax(err_out)) return NULL;
         id device = find_device(udid, err_out);
         if (!device) return NULL;
 

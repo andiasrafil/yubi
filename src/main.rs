@@ -43,7 +43,7 @@ fn detect_platform(target: &str, explicit: Option<&str>) -> &'static str {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        println!("yubi 0.1.0 (指) — Zero-dependency native UI automation for iOS Simulator & Android Emulator");
+        println!("yubi 0.6.0 (指) — Zero-dependency native UI automation for iOS Simulator & Android Emulator");
         println!("Auto-detects platform from --target (<iOS-UDID> or <Android-Serial>), or pass --platform ios|android.");
         println!();
         println!("Commands:");
@@ -73,7 +73,7 @@ fn main() {
     let plat_flag = flag_val(rest, &["--platform", "-p"]);
 
     match sub {
-        "version" | "--version" | "-v" => println!("yubi 0.5.0"),
+        "version" | "--version" | "-v" => println!("yubi 0.6.0"),
         "mcp" => mcp::serve_stdio(),
         "record" => {
             let action = rest.first().map(|s| s.as_str()).unwrap_or("status");

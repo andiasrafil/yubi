@@ -1,11 +1,165 @@
+use std::collections::HashMap;
+use std::env;
+use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::refs::{self, UiRef};
+
 const ADB_ADDR: &str = "127.0.0.1:5037";
+
+// MARK: - Direct QEMU Android Emulator Console TCP (Zero ADB / Zero sh / Zero Binder / Zero ART JVM!)
+
+pub struct QemuConsole {
+    stream: TcpStream,
+    reader: BufReader<TcpStream>,
+}
+
+impl QemuConsole {
+    pub fn port_for_serial(serial: &str) -> Option<u16> {
+        serial.strip_prefix("emulator-")?.parse::<u16>().ok()
+    }
+
+    fn read_auth_token() -> Option<String> {
+        let home = env::var("HOME").ok()?;
+        let tok = fs::read_to_string(format!("{}/.emulator_console_auth_token", home)).ok()?;
+        let t = tok.trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    }
+
+    fn read_until_ok(&mut self) -> Result<String, String> {
+        let mut last = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self.reader.read_line(&mut line).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("QEMU console EOF".to_string());
+            }
+            let t = line.trim();
+            if t == "OK" {
+                return Ok(last);
+            }
+            if t.starts_with("KO:") {
+                return Err(t.to_string());
+            }
+            if !t.is_empty() {
+                last = t.to_string();
+            }
+        }
+    }
+
+    pub fn connect(serial: &str) -> Option<Self> {
+        let port = Self::port_for_serial(serial)?;
+        let token = Self::read_auth_token()?;
+        let stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let reader = BufReader::new(stream.try_clone().ok()?);
+        let mut qc = QemuConsole { stream, reader };
+        qc.read_until_ok().ok()?; // welcome banner
+        qc.send_cmd(&format!("auth {}", token)).ok()?;
+        Some(qc)
+    }
+
+    pub fn send_cmd(&mut self, cmd: &str) -> Result<String, String> {
+        writeln!(self.stream, "{}", cmd).map_err(|e| e.to_string())?;
+        self.stream.flush().map_err(|e| e.to_string())?;
+        self.read_until_ok()
+    }
+
+    pub fn tap(&mut self, x: f64, y: f64) -> Result<(), String> {
+        let ix = x.round() as i32;
+        let iy = y.round() as i32;
+        // Device 0 = touchscreen, buttonstate 1 = pressed, 0 = released (exact pixel coordinates!)
+        self.send_cmd(&format!("event mouse {} {} 0 1", ix, iy))?;
+        std::thread::sleep(Duration::from_millis(6));
+        self.send_cmd(&format!("event mouse {} {} 0 0", ix, iy))?;
+        Ok(())
+    }
+
+    pub fn swipe(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, dur_ms: i32) -> Result<(), String> {
+        let steps = (dur_ms / 18).clamp(4, 16);
+        let step_ms = (dur_ms.max(40) / steps).max(8) as u64;
+        self.send_cmd(&format!("event mouse {} {} 0 1", x1.round() as i32, y1.round() as i32))?;
+        for i in 1..=steps {
+            std::thread::sleep(Duration::from_millis(step_ms));
+            let t = (i as f64) / (steps as f64);
+            let ix = (x1 + (x2 - x1) * t).round() as i32;
+            let iy = (y1 + (y2 - y1) * t).round() as i32;
+            self.send_cmd(&format!("event mouse {} {} 0 1", ix, iy))?;
+        }
+        self.send_cmd(&format!("event mouse {} {} 0 0", x2.round() as i32, y2.round() as i32))?;
+        Ok(())
+    }
+
+    pub fn type_text(&mut self, text: &str) -> Result<(), String> {
+        // QEMU `event text` handles printable ASCII cleanly in ~1.6ms (no newlines)
+        if !text.is_empty() && text.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+            self.send_cmd(&format!("event text {}", text))?;
+            Ok(())
+        } else {
+            Err("non-ascii".to_string())
+        }
+    }
+
+    pub fn set_posture(&mut self, mode: &str) -> Result<(), String> {
+        match mode {
+            "folded" | "closed" | "cover" => {
+                let _ = self.send_cmd("fold");
+                let _ = self.send_cmd("sensor set hinge-angle 0");
+                Ok(())
+            }
+            "unfolded" | "open" | "flat" | "tablet" => {
+                let _ = self.send_cmd("unfold");
+                let _ = self.send_cmd("sensor set hinge-angle 180");
+                Ok(())
+            }
+            "half" | "tabletop" | "flex" => {
+                let _ = self.send_cmd("unfold");
+                let _ = self.send_cmd("sensor set hinge-angle 90");
+                Ok(())
+            }
+            _ => Err("unsupported".to_string()),
+        }
+    }
+}
+
+// Persistent cached QEMU console connections (makes `yubi mcp` AND in-process flows zero-reconnect!)
+fn qemu_pool() -> &'static Mutex<HashMap<String, QemuConsole>> {
+    static POOL: OnceLock<Mutex<HashMap<String, QemuConsole>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn with_qemu<F, T>(serial: &str, mut f: F) -> Option<T>
+where
+    F: FnMut(&mut QemuConsole) -> Result<T, String>,
+{
+    QemuConsole::port_for_serial(serial)?;
+    let mut map = qemu_pool().lock().ok()?;
+    if let Some(qc) = map.get_mut(serial) {
+        if let Ok(v) = f(qc) {
+            return Some(v);
+        }
+        map.remove(serial);
+    }
+    let mut qc = QemuConsole::connect(serial)?;
+    let res = f(&mut qc).ok()?;
+    map.insert(serial.to_string(), qc);
+    Some(res)
+}
+
+pub fn try_qemu_posture(serial: &str, mode: &str) -> bool {
+    with_qemu(serial, |qc| qc.set_posture(mode)).is_some()
+}
+
+// MARK: - Raw ADB TCP :5037 Transport (TCP_NODELAY)
 
 fn adb_send(stream: &mut TcpStream, msg: &str) -> Result<(), String> {
     let header = format!("{:04x}", msg.len());
@@ -30,6 +184,7 @@ fn adb_send(stream: &mut TcpStream, msg: &str) -> Result<(), String> {
 fn adb_connect() -> Result<TcpStream, String> {
     let s = TcpStream::connect(ADB_ADDR)
         .map_err(|e| format!("ADB server unreachable at {} ({})", ADB_ADDR, e))?;
+    let _ = s.set_nodelay(true);
     let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
     Ok(s)
 }
@@ -49,7 +204,7 @@ pub fn shell_bytes(serial: &str, cmd: &str) -> Result<Vec<u8>, String> {
     let mut s = adb_connect()?;
     adb_send(&mut s, &format!("host:transport:{}", serial))?;
     adb_send(&mut s, &format!("exec:{}", cmd))?;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(64 * 1024);
     let _ = s.read_to_end(&mut out);
     Ok(out)
 }
@@ -62,18 +217,6 @@ pub fn screenshot(serial: &str, out_path: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-pub fn open_url(serial: &str, url: &str) -> Result<(), String> {
-    shell(serial, &format!("am start -a android.intent.action.VIEW -d '{}'", url)).map(|_| ())
-}
-
-pub fn clear_state(serial: &str, pkg: &str) -> Result<(), String> {
-    shell(serial, &format!("pm clear {}", pkg)).map(|_| ())
-}
-
-pub fn launch(serial: &str, pkg: &str) -> Result<(), String> {
-    shell(serial, &format!("monkey -p {} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1", pkg)).map(|_| ())
-}
-
 pub fn shell(serial: &str, cmd: &str) -> Result<String, String> {
     let mut s = adb_connect()?;
     adb_send(&mut s, &format!("host:transport:{}", serial))?;
@@ -81,6 +224,37 @@ pub fn shell(serial: &str, cmd: &str) -> Result<String, String> {
     let mut out = String::new();
     let _ = s.read_to_string(&mut out);
     Ok(out)
+}
+
+pub fn shell_fast(serial: &str, cmd: &str) -> Result<String, String> {
+    if let Some(res) = try_daemon(serial, &format!("SH_OUT {}", cmd)) {
+        return res.map(|s| s.replace('\x1f', "\n"));
+    }
+    shell(serial, cmd)
+}
+
+pub fn open_url(serial: &str, url: &str) -> Result<(), String> {
+    let cmd = format!("cmd activity start-activity -a android.intent.action.VIEW -d '{}'", url);
+    if let Some(res) = try_daemon(serial, &format!("SH {}", cmd)) { return res.map(|_| ()); }
+    shell(serial, &cmd).map(|_| ())
+}
+
+pub fn clear_state(serial: &str, pkg: &str) -> Result<(), String> {
+    let cmd = format!("cmd package clear {}", pkg);
+    if let Some(res) = try_daemon(serial, &format!("SH {}", cmd)) { return res.map(|_| ()); }
+    shell(serial, &cmd).map(|_| ())
+}
+
+pub fn terminate_app(serial: &str, pkg: &str) -> Result<(), String> {
+    let cmd = format!("cmd activity force-stop {}", pkg);
+    if let Some(res) = try_daemon(serial, &format!("SH {}", cmd)) { return res.map(|_| ()); }
+    shell(serial, &cmd).map(|_| ())
+}
+
+pub fn launch(serial: &str, pkg: &str) -> Result<(), String> {
+    let cmd = format!("monkey -p {} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1", pkg);
+    if let Some(res) = try_daemon(serial, &format!("SH {}", cmd)) { return res.map(|_| ()); }
+    shell(serial, &cmd).map(|_| ())
 }
 
 fn escape_text(s: &str) -> String {
@@ -127,139 +301,355 @@ pub fn stop_daemon(serial: &str) -> Result<String, String> {
     }
 }
 
+fn run_adb_sh_capture(adb: &mut TcpStream, reader: &mut BufReader<TcpStream>, cmd: &str) -> Result<String, String> {
+    writeln!(adb, "{}; echo __YUBI_\"\"DONE__", cmd).map_err(|e| e.to_string())?;
+    adb.flush().map_err(|e| e.to_string())?;
+    let mut out = String::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("adb stream closed".to_string());
+        }
+        if line.trim() == "__YUBI_DONE__" {
+            break;
+        }
+        out.push_str(&line);
+    }
+    Ok(out)
+}
+
 pub fn serve(serial: &str) -> Result<(), String> {
     let sp = sock_path(serial);
     let _ = fs::remove_file(&sp);
 
-    // Open ONE persistent ADB interactive shell stream
+    // Open ONE persistent ADB interactive shell stream (TCP_NODELAY)
     let mut adb = adb_connect()?;
     adb_send(&mut adb, &format!("host:transport:{}", serial))?;
     adb_send(&mut adb, "shell:")?;
     let mut adb_reader = BufReader::new(adb.try_clone().map_err(|e| e.to_string())?);
 
-    // Flush initial shell prompt
-    let _ = writeln!(adb, "echo __YUBI_READY__");
+    // Disable PTY echo & flush initial shell prompt cleanly
+    let _ = writeln!(adb, "stty -echo 2>/dev/null; echo __YUBI_\"\"READY__");
     let _ = adb.flush();
     let mut line_buf = String::new();
     while adb_reader.read_line(&mut line_buf).unwrap_or(0) > 0 {
-        if line_buf.contains("__YUBI_READY__") { break; }
+        if line_buf.trim() == "__YUBI_READY__" { break; }
         line_buf.clear();
     }
 
-    let listener = UnixListener::bind(&sp).map_err(|e| format!("bind {}: {}", sp, e))?;
-    println!("yubi android daemon ready on {}", sp);
+    // Open persistent QEMU Emulator Console TCP connection for < 8ms hardware-level touch/type/swipe/posture!
+    let mut qemu = QemuConsole::connect(serial);
 
-    for stream in listener.incoming() {
+    let listener = UnixListener::bind(&sp).map_err(|e| format!("bind {}: {}", sp, e))?;
+    if qemu.is_some() {
+        println!("yubi android daemon ready on {} (QEMU direct TCP fast-path + persistent sh)", sp);
+    } else {
+        println!("yubi android daemon ready on {} (persistent cmd sh mode)", sp);
+    }
+
+    'accept: for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
-        let mut req_reader = BufReader::new(stream.try_clone().unwrap());
+        let Ok(cloned) = stream.try_clone() else { continue };
+        let mut req_reader = BufReader::new(cloned);
         let mut req = String::new();
-        if req_reader.read_line(&mut req).is_err() { continue; }
-        let req = req.trim();
-        if req == "STOP" {
-            let _ = writeln!(stream, "OK stopping");
-            let _ = fs::remove_file(&sp);
-            break;
-        }
-        if let Some(sh_cmd) = req.strip_prefix("SH ") {
-            if writeln!(adb, "{}; echo __YUBI_DONE__", sh_cmd).is_err() || adb.flush().is_err() {
-                let _ = writeln!(stream, "ERR adb stream closed");
-                break;
+        loop {
+            req.clear();
+            match req_reader.read_line(&mut req) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
             }
-            let mut resp_line = String::new();
-            while adb_reader.read_line(&mut resp_line).unwrap_or(0) > 0 {
-                if resp_line.contains("__YUBI_DONE__") { break; }
-                resp_line.clear();
+            let cmd_line = req.trim();
+            if cmd_line.is_empty() { continue; }
+            if cmd_line == "STOP" {
+                let _ = writeln!(stream, "OK stopping");
+                let _ = fs::remove_file(&sp);
+                break 'accept;
             }
-            let _ = writeln!(stream, "OK");
-        } else {
-            let _ = writeln!(stream, "ERR unknown");
+            if cmd_line == "PING" {
+                let _ = writeln!(stream, "OK pong");
+                let _ = stream.flush();
+                continue;
+            }
+            if let Some(rest) = cmd_line.strip_prefix("TAP ") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    let x: f64 = parts[0].parse().unwrap_or(0.0);
+                    let y: f64 = parts[1].parse().unwrap_or(0.0);
+                    let mut done = false;
+                    if let Some(ref mut qc) = qemu {
+                        if qc.tap(x, y).is_ok() {
+                            let _ = writeln!(stream, "OK");
+                            done = true;
+                        } else {
+                            qemu = QemuConsole::connect(serial);
+                        }
+                    }
+                    if !done {
+                        let sh_cmd = format!("cmd input tap {} {}", x as i32, y as i32);
+                        match run_adb_sh_capture(&mut adb, &mut adb_reader, &sh_cmd) {
+                            Ok(_) => { let _ = writeln!(stream, "OK"); }
+                            Err(e) => { let _ = writeln!(stream, "ERR {}", e); break 'accept; }
+                        }
+                    }
+                } else {
+                    let _ = writeln!(stream, "ERR bad tap args");
+                }
+            } else if let Some(rest) = cmd_line.strip_prefix("SWIPE ") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() >= 5 {
+                    let x1: f64 = parts[0].parse().unwrap_or(0.0);
+                    let y1: f64 = parts[1].parse().unwrap_or(0.0);
+                    let x2: f64 = parts[2].parse().unwrap_or(0.0);
+                    let y2: f64 = parts[3].parse().unwrap_or(0.0);
+                    let dur: i32 = parts[4].parse().unwrap_or(200);
+                    let mut done = false;
+                    if let Some(ref mut qc) = qemu {
+                        if qc.swipe(x1, y1, x2, y2, dur).is_ok() {
+                            let _ = writeln!(stream, "OK");
+                            done = true;
+                        } else {
+                            qemu = QemuConsole::connect(serial);
+                        }
+                    }
+                    if !done {
+                        let sh_cmd = format!("cmd input swipe {} {} {} {} {}", x1 as i32, y1 as i32, x2 as i32, y2 as i32, dur);
+                        match run_adb_sh_capture(&mut adb, &mut adb_reader, &sh_cmd) {
+                            Ok(_) => { let _ = writeln!(stream, "OK"); }
+                            Err(e) => { let _ = writeln!(stream, "ERR {}", e); break 'accept; }
+                        }
+                    }
+                } else {
+                    let _ = writeln!(stream, "ERR bad swipe args");
+                }
+            } else if let Some(txt) = cmd_line.strip_prefix("TYPE ") {
+                let mut done = false;
+                if let Some(ref mut qc) = qemu {
+                    if qc.type_text(txt).is_ok() {
+                        let _ = writeln!(stream, "OK");
+                        done = true;
+                    }
+                }
+                if !done {
+                    let sh_cmd = format!("cmd input text '{}'", escape_text(txt));
+                    match run_adb_sh_capture(&mut adb, &mut adb_reader, &sh_cmd) {
+                        Ok(_) => { let _ = writeln!(stream, "OK"); }
+                        Err(e) => { let _ = writeln!(stream, "ERR {}", e); break 'accept; }
+                    }
+                }
+            } else if let Some(mode) = cmd_line.strip_prefix("POSTURE ") {
+                if let Some(ref mut qc) = qemu {
+                    match qc.set_posture(mode) {
+                        Ok(()) => { let _ = writeln!(stream, "OK"); }
+                        Err(e) => { let _ = writeln!(stream, "ERR {}", e); }
+                    }
+                } else {
+                    let _ = writeln!(stream, "ERR no qemu console");
+                }
+            } else if let Some(sh_cmd) = cmd_line.strip_prefix("SH_OUT ") {
+                match run_adb_sh_capture(&mut adb, &mut adb_reader, sh_cmd) {
+                    Ok(out) => {
+                        let encoded = out.replace('\r', "").replace('\n', "\x1f");
+                        let _ = writeln!(stream, "OK {}", encoded);
+                    }
+                    Err(e) => { let _ = writeln!(stream, "ERR {}", e); break 'accept; }
+                }
+            } else if let Some(sh_cmd) = cmd_line.strip_prefix("SH ") {
+                match run_adb_sh_capture(&mut adb, &mut adb_reader, sh_cmd) {
+                    Ok(_) => { let _ = writeln!(stream, "OK"); }
+                    Err(e) => { let _ = writeln!(stream, "ERR {}", e); break 'accept; }
+                }
+            } else {
+                let _ = writeln!(stream, "ERR unknown");
+            }
+            let _ = stream.flush();
         }
     }
     Ok(())
 }
 
 pub fn tap(serial: &str, x: f64, y: f64) -> Result<(), String> {
-    let cmd = format!("input tap {} {}", x as i32, y as i32);
-    if let Some(res) = try_daemon(serial, &format!("SH {}", cmd)) { return res.map(|_| ()); }
-    shell(serial, &cmd).map(|_| ())
+    if let Some(res) = try_daemon(serial, &format!("TAP {} {}", x as i32, y as i32)) {
+        return res.map(|_| ());
+    }
+    if with_qemu(serial, |qc| qc.tap(x, y)).is_some() {
+        return Ok(());
+    }
+    shell(serial, &format!("cmd input tap {} {}", x as i32, y as i32)).map(|_| ())
 }
 
 pub fn swipe(serial: &str, x1: f64, y1: f64, x2: f64, y2: f64, dur_ms: i32) -> Result<(), String> {
-    let cmd = format!("input swipe {} {} {} {} {}", x1 as i32, y1 as i32, x2 as i32, y2 as i32, dur_ms);
-    if let Some(res) = try_daemon(serial, &format!("SH {}", cmd)) { return res.map(|_| ()); }
+    if let Some(res) = try_daemon(
+        serial,
+        &format!("SWIPE {} {} {} {} {}", x1 as i32, y1 as i32, x2 as i32, y2 as i32, dur_ms),
+    ) {
+        return res.map(|_| ());
+    }
+    if with_qemu(serial, |qc| qc.swipe(x1, y1, x2, y2, dur_ms)).is_some() {
+        return Ok(());
+    }
+    let cmd = format!("cmd input swipe {} {} {} {} {}", x1 as i32, y1 as i32, x2 as i32, y2 as i32, dur_ms);
     shell(serial, &cmd).map(|_| ())
 }
 
 pub fn type_text(serial: &str, text: &str) -> Result<(), String> {
-    let cmd = format!("input text '{}'", escape_text(text));
-    if let Some(res) = try_daemon(serial, &format!("SH {}", cmd)) { return res.map(|_| ()); }
+    if let Some(res) = try_daemon(serial, &format!("TYPE {}", text)) {
+        return res.map(|_| ());
+    }
+    if with_qemu(serial, |qc| qc.type_text(text)).is_some() {
+        return Ok(());
+    }
+    let cmd = format!("cmd input text '{}'", escape_text(text));
     shell(serial, &cmd).map(|_| ())
 }
 
 pub fn button(serial: &str, name: &str) -> Result<(), String> {
     let code = keycode_for(name)?;
-    let cmd = format!("input keyevent {}", code);
+    let cmd = format!("cmd input keyevent {}", code);
     if let Some(res) = try_daemon(serial, &format!("SH {}", cmd)) { return res.map(|_| ()); }
     shell(serial, &cmd).map(|_| ())
 }
 
-fn extract_attr<'a>(tag: &'a str, key: &str) -> &'a str {
-    let needle = format!("{}=\"", key);
-    if let Some(pos) = tag.find(&needle) {
-        let rest = &tag[pos + needle.len()..];
-        if let Some(end) = rest.find('"') {
-            return &rest[..end];
-        }
+pub fn posture_fast(serial: &str, mode: &str) -> bool {
+    if let Some(Ok(_)) = try_daemon(serial, &format!("POSTURE {}", mode)) {
+        return true;
     }
-    ""
+    try_qemu_posture(serial, mode)
 }
 
-fn parse_bounds(raw: &str) -> Option<[i32; 4]> {
-    let nums: Vec<i32> = raw
-        .split(|c: char| !c.is_ascii_digit() && c != '-')
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse::<i32>().ok())
-        .collect();
-    if nums.len() == 4 && nums[2] > nums[0] && nums[3] > nums[1] {
-        Some([nums[0], nums[1], nums[2], nums[3]])
+// MARK: - Zero-Allocation Byte-Slice Android XML Parser
+
+#[inline]
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let max_start = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= max_start {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn parse_bounds_bytes(b: &[u8]) -> Option<[i32; 4]> {
+    let mut nums = [0i32; 4];
+    let mut count = 0usize;
+    let mut i = 0usize;
+    let n = b.len();
+    while i < n && count < 4 {
+        while i < n && !b[i].is_ascii_digit() && b[i] != b'-' {
+            i += 1;
+        }
+        if i >= n { break; }
+        let neg = if b[i] == b'-' { i += 1; true } else { false };
+        let start = i;
+        let mut val: i32 = 0;
+        while i < n && b[i].is_ascii_digit() {
+            val = val.wrapping_mul(10).wrapping_add((b[i] - b'0') as i32);
+            i += 1;
+        }
+        if i == start { break; }
+        nums[count] = if neg { -val } else { val };
+        count += 1;
+    }
+    if count == 4 && nums[2] > nums[0] && nums[3] > nums[1] {
+        Some(nums)
     } else {
         None
     }
 }
 
-use crate::refs::{self, UiRef};
-
 pub fn parse_xml_to_refs(xml: &str, interactive_only: bool) -> Vec<UiRef> {
-    let mut elems = Vec::new();
+    let bytes = xml.as_bytes();
+    let mut elems = Vec::with_capacity(bytes.len() / 200 + 16);
     let mut idx = 1usize;
     let mut pos = 0usize;
-    while let Some(rel) = xml[pos..].find("<node ") {
-        let start = pos + rel;
-        let Some(end_rel) = xml[start..].find('>') else { break };
-        let tag = &xml[start..start + end_rel + 1];
-        pos = start + end_rel + 1;
+    let n = bytes.len();
 
-        let Some(b) = parse_bounds(extract_attr(tag, "bounds")) else { continue };
-        let cls = extract_attr(tag, "class");
-        let res_id = extract_attr(tag, "resource-id");
-        let text = extract_attr(tag, "text");
-        let desc = extract_attr(tag, "content-desc");
-        let clickable = extract_attr(tag, "clickable") == "true";
-        let focusable = extract_attr(tag, "focusable") == "true";
-        let editable = cls.contains("EditText");
-        let short_id = res_id.split(":id/").last().unwrap_or(res_id);
+    while pos + 6 < n {
+        let Some(rel) = find_subslice(&bytes[pos..], b"<node ") else { break };
+        let start = pos + rel + 6;
+        let mut end = start;
+        while end < n && bytes[end] != b'>' {
+            end += 1;
+        }
+        if end >= n { break; }
+        pos = end + 1;
+
+        let mut res_id: &[u8] = b"";
+        let mut text: &[u8] = b"";
+        let mut desc: &[u8] = b"";
+        let mut cls: &[u8] = b"";
+        let mut bounds_raw: &[u8] = b"";
+        let mut clickable = false;
+        let mut focusable = false;
+
+        let mut p = start;
+        while p < end {
+            while p < end && bytes[p].is_ascii_whitespace() { p += 1; }
+            let k_start = p;
+            while p < end && bytes[p] != b'=' && bytes[p] != b'/' && !bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            let key = &bytes[k_start..p];
+            if p + 1 >= end || bytes[p] != b'=' {
+                p += 1;
+                continue;
+            }
+            p += 1;
+            if bytes[p] != b'"' { continue; }
+            p += 1;
+            let v_start = p;
+            while p < end && bytes[p] != b'"' { p += 1; }
+            let val = &bytes[v_start..p];
+            if p < end { p += 1; }
+
+            match key {
+                b"bounds" => bounds_raw = val,
+                b"resource-id" => res_id = val,
+                b"text" => text = val,
+                b"content-desc" => desc = val,
+                b"class" => cls = val,
+                b"clickable" => clickable = val == b"true",
+                b"focusable" => focusable = val == b"true",
+                _ => {}
+            }
+        }
+
+        let Some(b) = parse_bounds_bytes(bounds_raw) else { continue };
+        let short_id = if let Some(p_id) = find_subslice(res_id, b":id/") {
+            &res_id[p_id + 4..]
+        } else {
+            res_id
+        };
         let label = if !desc.is_empty() { desc } else { text };
+        let editable = find_subslice(cls, b"EditText").is_some();
         let is_inter = clickable || editable || (focusable && (!short_id.is_empty() || !label.is_empty()));
 
         if interactive_only && !is_inter { continue; }
         if !interactive_only && !(is_inter || !short_id.is_empty() || !label.is_empty()) { continue; }
 
-        let role = if editable { "input" } else if cls.contains("Button") || clickable { "button" } else { "text" };
+        let role = if editable {
+            "input"
+        } else if clickable || find_subslice(cls, b"Button").is_some() {
+            "button"
+        } else {
+            "text"
+        };
+        let mut ref_id = String::with_capacity(8);
+        let _ = write!(ref_id, "@e{}", idx);
         elems.push(UiRef {
-            ref_id: format!("@e{}", idx),
+            ref_id,
             role: role.to_string(),
-            id: short_id.to_string(),
-            label: label.to_string(),
+            id: String::from_utf8_lossy(short_id).into_owned(),
+            label: String::from_utf8_lossy(label).into_owned(),
             cx: (b[0] + b[2]) / 2,
             cy: (b[1] + b[3]) / 2,
             bounds: b,
@@ -270,7 +660,7 @@ pub fn parse_xml_to_refs(xml: &str, interactive_only: bool) -> Vec<UiRef> {
 }
 
 pub fn describe_ui(serial: &str, interactive_only: bool) -> Result<String, String> {
-    let xml = shell(serial, "uiautomator dump /dev/tty")?;
+    let xml = shell_fast(serial, "uiautomator dump /dev/tty")?;
     let elems = parse_xml_to_refs(&xml, interactive_only);
     refs::save_refs(serial, &elems);
     Ok(refs::format_refs(&elems))
@@ -278,6 +668,106 @@ pub fn describe_ui(serial: &str, interactive_only: bool) -> Result<String, Strin
 
 pub fn run_flow_lines(serial: &str, lines: &[String]) -> Result<(), String> {
     let t0 = Instant::now();
+    // 1. Fast-path: if daemon is running OR QEMU console is reachable, execute taps/swipes/types directly over QEMU TCP!
+    let sp = sock_path(serial);
+    if Path::new(&sp).exists() {
+        if let Ok(mut stream) = UnixStream::connect(&sp) {
+            let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+            let mut steps = 0usize;
+            let mut resp = String::new();
+            for raw in lines {
+                let line = raw.trim();
+                if line.is_empty() || line.starts_with('#') { continue; }
+                steps += 1;
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                let wire = match parts[0] {
+                    "launch" if parts.len() >= 2 => {
+                        format!("SH monkey -p {} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1", parts[1])
+                    }
+                    "tap" if parts.len() >= 3 => format!("TAP {} {}", parts[1], parts[2]),
+                    "swipe" if parts.len() >= 5 => {
+                        let dur = parts.get(5).copied().unwrap_or("200");
+                        format!("SWIPE {} {} {} {} {}", parts[1], parts[2], parts[3], parts[4], dur)
+                    }
+                    "type" if line.len() > 5 => format!("TYPE {}", &line[5..]),
+                    "button" if parts.len() >= 2 => {
+                        let code = keycode_for(parts[1])?;
+                        format!("SH cmd input keyevent {}", code)
+                    }
+                    "sleep" if parts.len() >= 2 => {
+                        let ms: u64 = parts[1].parse().unwrap_or(300);
+                        std::thread::sleep(Duration::from_millis(ms));
+                        continue;
+                    }
+                    _ => return Err(format!("Unknown Android flow op: {}", line)),
+                };
+                writeln!(stream, "{}", wire).map_err(|e| e.to_string())?;
+                stream.flush().map_err(|e| e.to_string())?;
+                resp.clear();
+                reader.read_line(&mut resp).map_err(|e| e.to_string())?;
+                if let Some(err) = resp.trim().strip_prefix("ERR ") {
+                    return Err(err.to_string());
+                }
+            }
+            println!(
+                "yubi android flow PASS ({} steps in {:.1} ms via QEMU TCP daemon keep-alive)",
+                steps,
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+            return Ok(());
+        }
+    }
+
+    // 2. Cold fast-path for emulator: direct QEMU console connection for pure gesture flows (ZERO ADB shell!)
+    let all_qemu = QemuConsole::port_for_serial(serial).is_some()
+        && lines.iter().all(|raw| {
+            let l = raw.trim();
+            l.is_empty() || l.starts_with('#') || matches!(l.split_whitespace().next().unwrap_or(""), "tap" | "swipe" | "type" | "sleep")
+        });
+    if all_qemu {
+        if let Some(mut qc) = QemuConsole::connect(serial) {
+            let mut steps = 0usize;
+            for raw in lines {
+                let line = raw.trim();
+                if line.is_empty() || line.starts_with('#') { continue; }
+                steps += 1;
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                match parts[0] {
+                    "tap" if parts.len() >= 3 => {
+                        qc.tap(parts[1].parse().unwrap_or(0.0), parts[2].parse().unwrap_or(0.0))?;
+                    }
+                    "swipe" if parts.len() >= 5 => {
+                        let dur = parts.get(5).and_then(|s| s.parse().ok()).unwrap_or(200);
+                        qc.swipe(
+                            parts[1].parse().unwrap_or(0.0),
+                            parts[2].parse().unwrap_or(0.0),
+                            parts[3].parse().unwrap_or(0.0),
+                            parts[4].parse().unwrap_or(0.0),
+                            dur,
+                        )?;
+                    }
+                    "type" if line.len() > 5 => {
+                        if qc.type_text(&line[5..]).is_err() {
+                            shell(serial, &format!("cmd input text '{}'", escape_text(&line[5..])))?;
+                        }
+                    }
+                    "sleep" if parts.len() >= 2 => {
+                        let ms: u64 = parts[1].parse().unwrap_or(300);
+                        std::thread::sleep(Duration::from_millis(ms));
+                    }
+                    _ => {}
+                }
+            }
+            println!(
+                "yubi android flow PASS ({} steps in {:.1} ms via direct QEMU TCP)",
+                steps,
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+            return Ok(());
+        }
+    }
+
+    // 3. Physical device fallback: single ADB TCP stream using direct `cmd input`
     let mut batch: Vec<String> = Vec::new();
     let mut steps = 0usize;
     for raw in lines {
@@ -290,18 +780,18 @@ pub fn run_flow_lines(serial: &str, lines: &[String]) -> Result<(), String> {
                 batch.push(format!("monkey -p {} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1", parts[1]));
             }
             "tap" if parts.len() >= 3 => {
-                batch.push(format!("input tap {} {}", parts[1], parts[2]));
+                batch.push(format!("cmd input tap {} {}", parts[1], parts[2]));
             }
             "swipe" if parts.len() >= 5 => {
                 let dur = parts.get(5).copied().unwrap_or("250");
-                batch.push(format!("input swipe {} {} {} {} {}", parts[1], parts[2], parts[3], parts[4], dur));
+                batch.push(format!("cmd input swipe {} {} {} {} {}", parts[1], parts[2], parts[3], parts[4], dur));
             }
             "type" if line.len() > 5 => {
-                batch.push(format!("input text '{}'", escape_text(&line[5..])));
+                batch.push(format!("cmd input text '{}'", escape_text(&line[5..])));
             }
             "button" if parts.len() >= 2 => {
                 let code = keycode_for(parts[1])?;
-                batch.push(format!("input keyevent {}", code));
+                batch.push(format!("cmd input keyevent {}", code));
             }
             "sleep" if parts.len() >= 2 => {
                 let ms: f64 = parts[1].parse().unwrap_or(300.0);

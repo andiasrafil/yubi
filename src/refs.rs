@@ -1,3 +1,4 @@
+use std::fmt::Write as FmtWrite;
 use std::fs;
 
 #[derive(Clone, Debug)]
@@ -19,26 +20,31 @@ fn cache_path(target: &str) -> String {
     format!("/tmp/yubi-refs-{}.tsv", safe)
 }
 
-fn clean_tsv(s: &str) -> String {
-    s.replace(['\t', '\n', '\r'], " ")
+fn write_clean_tsv(buf: &mut String, s: &str) {
+    if !s.bytes().any(|b| b == b'\t' || b == b'\n' || b == b'\r') {
+        buf.push_str(s);
+        return;
+    }
+    for c in s.chars() {
+        buf.push(if matches!(c, '\t' | '\n' | '\r') { ' ' } else { c });
+    }
 }
 
 pub fn save_refs(target: &str, elems: &[UiRef]) {
     let mut buf = String::with_capacity(elems.len() * 64);
     for e in elems {
-        buf.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{},{},{},{}\n",
-            e.ref_id,
-            clean_tsv(&e.role),
-            clean_tsv(&e.id),
-            clean_tsv(&e.label),
-            e.cx,
-            e.cy,
-            e.bounds[0],
-            e.bounds[1],
-            e.bounds[2],
-            e.bounds[3]
-        ));
+        buf.push_str(&e.ref_id);
+        buf.push('\t');
+        write_clean_tsv(&mut buf, &e.role);
+        buf.push('\t');
+        write_clean_tsv(&mut buf, &e.id);
+        buf.push('\t');
+        write_clean_tsv(&mut buf, &e.label);
+        let _ = writeln!(
+            buf,
+            "\t{}\t{}\t{},{},{},{}",
+            e.cx, e.cy, e.bounds[0], e.bounds[1], e.bounds[2], e.bounds[3]
+        );
     }
     let _ = fs::write(cache_path(target), buf);
 }
@@ -90,10 +96,14 @@ pub fn find_by_label(elems: &[UiRef], label_query: &str) -> Option<(f64, f64)> {
 pub fn format_refs(elems: &[UiRef]) -> String {
     let mut out = String::with_capacity(elems.len() * 64);
     for e in elems {
-        out.push_str(&format!("{:<4} [{}]", e.ref_id, e.role));
-        if !e.id.is_empty() { out.push_str(&format!(" id=\"{}\"", e.id)); }
-        if !e.label.is_empty() { out.push_str(&format!(" label=\"{}\"", e.label)); }
-        out.push_str(&format!(" bounds=[{},{},{},{}]\n", e.bounds[0], e.bounds[1], e.bounds[2], e.bounds[3]));
+        let _ = write!(out, "{:<4} [{}]", e.ref_id, e.role);
+        if !e.id.is_empty() {
+            let _ = write!(out, " id=\"{}\"", e.id);
+        }
+        if !e.label.is_empty() {
+            let _ = write!(out, " label=\"{}\"", e.label);
+        }
+        let _ = writeln!(out, " bounds=[{},{},{},{}]", e.bounds[0], e.bounds[1], e.bounds[2], e.bounds[3]);
     }
     out
 }
