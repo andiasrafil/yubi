@@ -13,6 +13,18 @@ One **`703 KB`** single binary built in pure Rust + a tiny Objective-C bridge (`
 
 ---
 
+## Live 25-Step Demo: iOS Simulator & Android Emulator (`yubi` v0.6.0)
+
+> Recorded live at **1× real-time speed** — **25 steps each** covering scrolling, navigation, Dark/Light mode & Airplane toggles, horizontal sliders (`Text Size` & `Media volume`), and live typing (`4.10 s` pure `yubi` action on iOS Simulator, `6.02 s` on Android Emulator).
+
+![yubi v0.6.0 25-step live demo on iOS Simulator and Android Emulator](assets/yubi-ios-android-25step.gif)
+
+- **Side-by-Side MP4 (`1.25 MB`, 30fps):** [yubi-ios-android-25step.mp4](assets/yubi-ios-android-25step.mp4)
+- **iOS Simulator Only (`1.12 MB`, iPhone 16 · iOS 27.2):** [yubi-ios-25step.mp4](assets/yubi-ios-25step.mp4)
+- **Android Emulator Only (`0.78 MB`, ARM64 · QEMU TCP):** [yubi-android-25step.mp4](assets/yubi-android-25step.mp4)
+
+---
+
 ## Side-by-Side Live Video Comparison (25-Step iPhone 16 E2E Flow)
 
 > **XCTest (`35.19 s`)** vs **`yubi` Rust (`6.09 s`)** vs **`akayubi` Blood (`6.14 s`)** — recorded live on iPhone 16 (iOS 27.2).

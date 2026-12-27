@@ -99,6 +99,7 @@ impl QemuConsole {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn type_text(&mut self, text: &str) -> Result<(), String> {
         // QEMU `event text` handles printable ASCII cleanly in ~1.6ms (no newlines)
         if !text.is_empty() && text.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
@@ -424,19 +425,11 @@ pub fn serve(serial: &str) -> Result<(), String> {
                     let _ = writeln!(stream, "ERR bad swipe args");
                 }
             } else if let Some(txt) = cmd_line.strip_prefix("TYPE ") {
-                let mut done = false;
-                if let Some(ref mut qc) = qemu {
-                    if qc.type_text(txt).is_ok() {
-                        let _ = writeln!(stream, "OK");
-                        done = true;
-                    }
-                }
-                if !done {
-                    let sh_cmd = format!("cmd input text '{}'", escape_text(txt));
-                    match run_adb_sh_capture(&mut adb, &mut adb_reader, &sh_cmd) {
-                        Ok(_) => { let _ = writeln!(stream, "OK"); }
-                        Err(e) => { let _ = writeln!(stream, "ERR {}", e); break 'accept; }
-                    }
+                // Use `cmd input text` (injects directly into Android InputMethod/InputManager reliably across all views)
+                let sh_cmd = format!("cmd input text '{}'", escape_text(txt));
+                match run_adb_sh_capture(&mut adb, &mut adb_reader, &sh_cmd) {
+                    Ok(_) => { let _ = writeln!(stream, "OK"); }
+                    Err(e) => { let _ = writeln!(stream, "ERR {}", e); break 'accept; }
                 }
             } else if let Some(mode) = cmd_line.strip_prefix("POSTURE ") {
                 if let Some(ref mut qc) = qemu {
@@ -496,9 +489,6 @@ pub fn swipe(serial: &str, x1: f64, y1: f64, x2: f64, y2: f64, dur_ms: i32) -> R
 pub fn type_text(serial: &str, text: &str) -> Result<(), String> {
     if let Some(res) = try_daemon(serial, &format!("TYPE {}", text)) {
         return res.map(|_| ());
-    }
-    if with_qemu(serial, |qc| qc.type_text(text)).is_some() {
-        return Ok(());
     }
     let cmd = format!("cmd input text '{}'", escape_text(text));
     shell(serial, &cmd).map(|_| ())
@@ -747,9 +737,7 @@ pub fn run_flow_lines(serial: &str, lines: &[String]) -> Result<(), String> {
                         )?;
                     }
                     "type" if line.len() > 5 => {
-                        if qc.type_text(&line[5..]).is_err() {
-                            shell(serial, &format!("cmd input text '{}'", escape_text(&line[5..])))?;
-                        }
+                        shell(serial, &format!("cmd input text '{}'", escape_text(&line[5..])))?;
                     }
                     "sleep" if parts.len() >= 2 => {
                         let ms: u64 = parts[1].parse().unwrap_or(300);

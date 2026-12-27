@@ -407,7 +407,7 @@ int sim_tap(const char *udid, double x, double y, char **err_out) {
         void *downMsg = g_indigoMouse(&pt, NULL, INDIGO_TARGET_HARDWARE, INDIGO_TOUCH_DOWN, 0, pts.width, pts.height, pts.height);
         if (!send_hid_message_sync(client, downMsg, err_out)) return -1;
 
-        usleep(18000); // > 16.67ms (1 VSync frame) so UIKit reliably registers touch down + up
+        usleep(35000); // 35ms press hold clears UIKit UIScrollView delaysContentTouches reliably
 
         void *upMsg = g_indigoMouse(&pt, NULL, INDIGO_TARGET_HARDWARE, INDIGO_TOUCH_UP, 0, pts.width, pts.height, pts.height);
         if (!send_hid_message_sync(client, upMsg, err_out)) return -1;
@@ -522,29 +522,20 @@ int sim_type(const char *udid, const char *text, char **err_out) {
             BOOL shift = NO;
             uint32_t code = ascii_to_usb_hid(text[i], &shift);
             if (code == 0) continue;
-            BOOL isLast = (i + 1 == len);
             if (shift) {
                 void *sd = g_indigoKeyboard(0xE1, INDIGO_KEY_DOWN);
-                if (!send_hid_message_async(client, sd, err_out)) return -1;
+                if (!send_hid_message_sync(client, sd, err_out)) return -1;
             }
             void *kd = g_indigoKeyboard(code, INDIGO_KEY_DOWN);
-            if (!send_hid_message_async(client, kd, err_out)) return -1;
-            usleep(4000);
+            if (!send_hid_message_sync(client, kd, err_out)) return -1;
+            usleep(10000);
             void *ku = g_indigoKeyboard(code, INDIGO_KEY_UP);
-            if (isLast && !shift) {
-                if (!send_hid_message_sync(client, ku, err_out)) return -1;
-            } else {
-                if (!send_hid_message_async(client, ku, err_out)) return -1;
-            }
+            if (!send_hid_message_sync(client, ku, err_out)) return -1;
             if (shift) {
                 void *su = g_indigoKeyboard(0xE1, INDIGO_KEY_UP);
-                if (isLast) {
-                    if (!send_hid_message_sync(client, su, err_out)) return -1;
-                } else {
-                    if (!send_hid_message_async(client, su, err_out)) return -1;
-                }
+                if (!send_hid_message_sync(client, su, err_out)) return -1;
             }
-            if (!isLast) usleep(4000);
+            usleep(10000);
         }
         return 0;
     }
