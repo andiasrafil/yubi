@@ -93,6 +93,37 @@ pub fn open_url(platform: &str, target: &str, url: &str) -> Result<(), String> {
     }
 }
 
+fn resolve_coord(raw: &str, max_dim: f64) -> f64 {
+    let t = raw.trim();
+    if let Some(pct) = t.strip_suffix('%') {
+        let p: f64 = pct.trim().parse().unwrap_or(50.0);
+        return (p / 100.0) * max_dim;
+    }
+    t.parse().unwrap_or(0.0)
+}
+
+fn default_screen_dims(platform: &str, target: &str) -> (f64, f64) {
+    if platform == "ios" {
+        if let Ok(j) = ios::list_devices_json() {
+            if let Some(pos) = j.find(target) {
+                let slice = &j[pos..];
+                let get_i = |k: &str| -> Option<f64> {
+                    let p = slice.find(k)?;
+                    let rest = slice[p + k.len()..].trim_start();
+                    let n: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    n.parse().ok()
+                };
+                if let (Some(w), Some(h)) = (get_i("\"width\":"), get_i("\"height\":")) {
+                    if w > 100.0 && h > 100.0 { return (w, h); }
+                }
+            }
+        }
+        (393.0, 852.0)
+    } else {
+        (1080.0, 2400.0)
+    }
+}
+
 fn resolve_tap_coords(platform: &str, target: &str, rest: &str) -> Result<(f64, f64), String> {
     let parts: Vec<&str> = rest.split_whitespace().collect();
     if parts.is_empty() {
@@ -104,27 +135,38 @@ fn resolve_tap_coords(platform: &str, target: &str, rest: &str) -> Result<(f64, 
             .ok_or_else(|| format!("Ref '{}' not found", parts[0]));
     }
     if parts[0] == "--id" && parts.len() >= 2 {
-        let mut cached = refs::load_refs(target);
-        if refs::find_by_id(&cached, parts[1]).is_none() && platform == "android" {
-            let _ = android::describe_ui(target, false);
-            cached = refs::load_refs(target);
+        for attempt in 0..3 {
+            let mut cached = refs::load_refs(target);
+            if refs::find_by_id(&cached, parts[1]).is_none() || attempt > 0 {
+                let _ = if platform == "ios" { ios::describe_ui(target) } else { android::describe_ui(target, false) };
+                cached = refs::load_refs(target);
+            }
+            if let Some(c) = refs::find_by_id(&cached, parts[1]) {
+                return Ok(c);
+            }
+            if attempt < 2 { std::thread::sleep(Duration::from_millis(250)); }
         }
-        return refs::find_by_id(&cached, parts[1])
-            .ok_or_else(|| format!("id='{}' not found", parts[1]));
+        return Err(format!("id='{}' not found", parts[1]));
     }
     if parts[0] == "--label" && parts.len() >= 2 {
         let lbl = rest.strip_prefix("--label").unwrap_or("").trim().trim_matches('"');
-        let mut cached = refs::load_refs(target);
-        if refs::find_by_label(&cached, lbl).is_none() && platform == "android" {
-            let _ = android::describe_ui(target, false);
-            cached = refs::load_refs(target);
+        for attempt in 0..3 {
+            let mut cached = refs::load_refs(target);
+            if refs::find_by_label(&cached, lbl).is_none() || attempt > 0 {
+                let _ = if platform == "ios" { ios::describe_ui(target) } else { android::describe_ui(target, false) };
+                cached = refs::load_refs(target);
+            }
+            if let Some(c) = refs::find_by_label(&cached, lbl) {
+                return Ok(c);
+            }
+            if attempt < 2 { std::thread::sleep(Duration::from_millis(250)); }
         }
-        return refs::find_by_label(&cached, lbl)
-            .ok_or_else(|| format!("label='{}' not found", lbl));
+        return Err(format!("label='{}' not found", lbl));
     }
     if parts.len() >= 2 {
-        let x: f64 = parts[0].parse().map_err(|_| format!("invalid x '{}'", parts[0]))?;
-        let y: f64 = parts[1].parse().map_err(|_| format!("invalid y '{}'", parts[1]))?;
+        let (sw, sh) = default_screen_dims(platform, target);
+        let x = resolve_coord(parts[0], sw);
+        let y = resolve_coord(parts[1], sh);
         return Ok((x, y));
     }
     Err(format!("Invalid tap args: {}", rest))
@@ -197,17 +239,33 @@ fn parse_maestro_yaml(content: &str, base_dir: &Path, depth: usize, out: &mut Ve
         };
         let item = item.trim();
 
-        // Collect any indented child key: value pairs belonging to this list item
+        // Collect any indented child lines belonging to this list item
         let mut children: Vec<(String, String)> = Vec::new();
+        let mut nested_cmds: Vec<String> = Vec::new();
+        let mut in_commands = false;
         while i < lines.len() {
             let raw = &lines[i];
             let ct = raw.trim();
             if ct.is_empty() || ct.starts_with('#') { i += 1; continue; }
-            if (raw.starts_with("  ") || raw.starts_with('\t')) && !ct.starts_with("- ") {
-                if let Some((k, v)) = ct.split_once(':') {
-                    children.push((k.trim().to_string(), unquote(v)));
+            if raw.starts_with("  ") || raw.starts_with('\t') {
+                if ct == "commands:" {
+                    in_commands = true;
+                    i += 1;
+                    continue;
                 }
-                i += 1;
+                if in_commands {
+                    nested_cmds.push(raw.trim_start().to_string());
+                    i += 1;
+                    continue;
+                }
+                if !ct.starts_with("- ") {
+                    if let Some((k, v)) = ct.split_once(':') {
+                        children.push((k.trim().to_string(), unquote(v)));
+                    }
+                    i += 1;
+                    continue;
+                }
+                break;
             } else {
                 break;
             }
@@ -234,7 +292,43 @@ fn parse_maestro_yaml(content: &str, base_dir: &Path, depth: usize, out: &mut Ve
         } else if item == "waitForAnimationToEnd" || item.starts_with("waitForAnimationToEnd:") {
             out.push("wait-idle 10".to_string());
         } else if item == "scroll" {
-            out.push("swipe 200 650 200 220 250".to_string());
+            out.push("swipe 50% 75% 50% 25% 250".to_string());
+        } else if item == "back" {
+            out.push("button back".to_string());
+        } else if item == "stopApp" {
+            let id = child_val("appId").unwrap_or_else(|| app_id.clone());
+            if !id.is_empty() { out.push(format!("stop-app {}", id)); }
+        } else if let Some(v) = item.strip_prefix("stopApp:") {
+            let id = unquote(v);
+            let id = if id.is_empty() { app_id.clone() } else { id };
+            if !id.is_empty() { out.push(format!("stop-app {}", id)); }
+        } else if item == "scrollUntilVisible:" {
+            let needle = child_val("element")
+                .or_else(|| child_val("text"))
+                .or_else(|| child_val("id"))
+                .unwrap_or_default();
+            let dir = child_val("direction").unwrap_or_else(|| "DOWN".into()).to_uppercase();
+            if !needle.is_empty() {
+                out.push(format!("scroll-until {} {}", dir, needle));
+            }
+        } else if item == "extendedWaitUntil:" {
+            let timeout_ms: u64 = child_val("timeout").and_then(|s| s.parse().ok()).unwrap_or(10000);
+            let secs = (timeout_ms / 1000).max(1);
+            if let Some(vis) = child_val("visible") {
+                if !vis.is_empty() { out.push(format!("wait-for-secs {} {}", secs, vis)); }
+            } else if let Some(nvis) = child_val("notVisible") {
+                if !nvis.is_empty() { out.push(format!("wait-not-visible {} {}", secs, nvis)); }
+            }
+        } else if item == "repeat:" {
+            let times: usize = child_val("times").and_then(|s| s.parse().ok()).unwrap_or(1).min(50);
+            if !nested_cmds.is_empty() {
+                let sub_yaml = nested_cmds.join("\n");
+                let mut sub_ops = Vec::new();
+                parse_maestro_yaml(&sub_yaml, base_dir, depth + 1, &mut sub_ops)?;
+                for _ in 0..times {
+                    out.extend(sub_ops.iter().cloned());
+                }
+            }
         } else if let Some(v) = item.strip_prefix("tapOn:") {
             let v = unquote(v);
             if !v.is_empty() {
@@ -372,11 +466,55 @@ pub fn run_unified_flow(platform: &str, target: &str, file: &str) -> Result<(), 
                 let (x, y) = resolve_tap_coords(platform, target, &line[4..])?;
                 if platform == "ios" { ios::tap(target, x, y)?; } else { android::tap(target, x, y)?; }
             }
+            "stop-app" if parts.len() >= 2 => {
+                crate::diag::terminate_app(platform, target, parts[1])?;
+            }
+            "wait-for-secs" if parts.len() >= 3 => {
+                let secs: u64 = parts[1].parse().unwrap_or(10);
+                let prefix_len = "wait-for-secs ".len() + parts[1].len() + 1;
+                let needle = line[prefix_len..].trim().trim_matches('"');
+                let _ = wait_for(platform, target, needle, secs)?;
+            }
+            "wait-not-visible" if parts.len() >= 3 => {
+                let secs: u64 = parts[1].parse().unwrap_or(10);
+                let prefix_len = "wait-not-visible ".len() + parts[1].len() + 1;
+                let needle = line[prefix_len..].trim().trim_matches('"').to_lowercase();
+                let start = Instant::now();
+                let mut gone = false;
+                while start.elapsed() < Duration::from_secs(secs) {
+                    let tree = if platform == "ios" { ios::describe_ui(target)? } else { android::describe_ui(target, false)? };
+                    if !tree.to_lowercase().contains(&needle) { gone = true; break; }
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                if !gone { return Err(format!("step {} wait-not-visible '{}' timed out", step, needle)); }
+            }
+            "scroll-until" if parts.len() >= 3 => {
+                let dir = parts[1];
+                let prefix_len = "scroll-until ".len() + dir.len() + 1;
+                let needle = line[prefix_len..].trim().trim_matches('"').to_lowercase();
+                let (sw, sh) = default_screen_dims(platform, target);
+                let (x1, y1, x2, y2) = match dir {
+                    "UP" => (sw * 0.5, sh * 0.25, sw * 0.5, sh * 0.75),
+                    "LEFT" => (sw * 0.8, sh * 0.5, sw * 0.2, sh * 0.5),
+                    "RIGHT" => (sw * 0.2, sh * 0.5, sw * 0.8, sh * 0.5),
+                    _ => (sw * 0.5, sh * 0.75, sw * 0.5, sh * 0.25),
+                };
+                let mut found = false;
+                for _ in 0..10 {
+                    let tree = if platform == "ios" { ios::describe_ui(target)? } else { android::describe_ui(target, false)? };
+                    if tree.to_lowercase().contains(&needle) { found = true; break; }
+                    if platform == "ios" { ios::swipe(target, x1, y1, x2, y2, 10, 260)?; }
+                    else { android::swipe(target, x1, y1, x2, y2, 260)?; }
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                if !found { return Err(format!("step {} scrollUntilVisible '{}' not found after 10 scrolls", step, needle)); }
+            }
             "swipe" if parts.len() >= 5 => {
-                let x1 = parts[1].parse().unwrap_or(0.0);
-                let y1 = parts[2].parse().unwrap_or(0.0);
-                let x2 = parts[3].parse().unwrap_or(0.0);
-                let y2 = parts[4].parse().unwrap_or(0.0);
+                let (sw, sh) = default_screen_dims(platform, target);
+                let x1 = resolve_coord(parts[1], sw);
+                let y1 = resolve_coord(parts[2], sh);
+                let x2 = resolve_coord(parts[3], sw);
+                let y2 = resolve_coord(parts[4], sh);
                 let dur = parts.get(5).and_then(|s| s.parse().ok()).unwrap_or(250);
                 if platform == "ios" { ios::swipe(target, x1, y1, x2, y2, 10, dur)?; }
                 else { android::swipe(target, x1, y1, x2, y2, dur)?; }
@@ -394,8 +532,14 @@ pub fn run_unified_flow(platform: &str, target: &str, file: &str) -> Result<(), 
             }
             "assert-visible" if line.len() > 15 => {
                 let needle = line[15..].trim().trim_matches('"');
-                let tree = if platform == "ios" { ios::describe_ui(target)? } else { android::describe_ui(target, false)? };
-                if !tree.to_lowercase().contains(&needle.to_lowercase()) {
+                let q = needle.to_lowercase();
+                let mut ok = false;
+                for attempt in 0..3 {
+                    let tree = if platform == "ios" { ios::describe_ui(target)? } else { android::describe_ui(target, false)? };
+                    if tree.to_lowercase().contains(&q) { ok = true; break; }
+                    if attempt < 2 { std::thread::sleep(Duration::from_millis(250)); }
+                }
+                if !ok {
                     return Err(format!("step {} assert-visible '{}' FAILED", step, needle));
                 }
             }

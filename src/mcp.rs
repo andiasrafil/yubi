@@ -85,7 +85,13 @@ fn tools_schema() -> &'static str {
 {"name":"yubi_logs","description":"Fetch recent error/crash logs for target simulator or emulator (saves full lossless log to /tmp)","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"app":{"type":"string"},"lines":{"type":"number"},"errors_only":{"type":"boolean"}},"required":["target"]}},
 {"name":"yubi_sentei","description":"Prune non-core simulator daemons or Android bloatware to cut RAM (live, no reboot)","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"profile":{"type":"string"},"keep":{"type":"string"},"off":{"type":"boolean"}},"required":["target"]}},
 {"name":"yubi_wait_idle","description":"Wait until screen pixels stabilize","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"timeout":{"type":"number"}},"required":["target"]}},
-{"name":"yubi_open_url","description":"Open deep link URL on target","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"url":{"type":"string"}},"required":["target","url"]}}
+{"name":"yubi_open_url","description":"Open deep link URL on target","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"url":{"type":"string"}},"required":["target","url"]}},
+{"name":"yubi_install_app","description":"Install .app bundle (iOS) or .apk (Android emulator / USB/Wi-Fi device)","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"path":{"type":"string"}},"required":["target","path"]}},
+{"name":"yubi_launch_app","description":"Launch app by bundleId (iOS) or package name (Android)","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"app_id":{"type":"string"}},"required":["target","app_id"]}},
+{"name":"yubi_terminate_app","description":"Force-stop / terminate an app on target","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"app_id":{"type":"string"}},"required":["target","app_id"]}},
+{"name":"yubi_list_apps","description":"List installed 3rd-party apps on target","inputSchema":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}},
+{"name":"yubi_flow","description":"Execute a Maestro-compatible .yaml or .flow E2E script (supports scrollUntilVisible, repeat, extendedWaitUntil)","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"file":{"type":"string"}},"required":["target","file"]}},
+{"name":"yubi_clipboard","description":"Get or set device clipboard text","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"}},"required":["target"]}}
 ]}"#
 }
 
@@ -180,6 +186,28 @@ fn handle_tool_call(req: &str) -> Result<String, String> {
             flow::open_url(plat, &target, &url)?;
             Ok(format!("Opened {}", url))
         }
+        "yubi_install_app" => {
+            let path = extract_str(req, "path").ok_or("missing path")?;
+            diag::install_app(plat, &target, &path)
+        }
+        "yubi_launch_app" => {
+            let app_id = extract_str(req, "app_id").ok_or("missing app_id")?;
+            diag::launch_app(plat, &target, &app_id)
+        }
+        "yubi_terminate_app" => {
+            let app_id = extract_str(req, "app_id").ok_or("missing app_id")?;
+            diag::terminate_app(plat, &target, &app_id)
+        }
+        "yubi_list_apps" => diag::list_apps(plat, &target),
+        "yubi_flow" => {
+            let file = extract_str(req, "file").ok_or("missing file")?;
+            flow::run_unified_flow(plat, &target, &file)?;
+            Ok(format!("Flow PASS: {}", file))
+        }
+        "yubi_clipboard" => {
+            let txt = extract_str(req, "text");
+            diag::clipboard(plat, &target, txt.as_deref())
+        }
         _ => Err(format!("Unknown tool '{}'", name)),
     }
 }
@@ -197,7 +225,7 @@ pub fn serve_stdio() {
 
         let resp = match method.as_str() {
             "initialize" => format!(
-                r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"yubi","version":"0.2.0"}}}}}}"#,
+                r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"yubi","version":"0.4.0"}}}}}}"#,
                 id
             ),
             "notifications/initialized" => continue,

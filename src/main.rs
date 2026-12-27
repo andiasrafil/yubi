@@ -69,8 +69,37 @@ fn main() {
     let plat_flag = flag_val(rest, &["--platform", "-p"]);
 
     match sub {
-        "version" | "--version" | "-v" => println!("yubi 0.3.0"),
+        "version" | "--version" | "-v" => println!("yubi 0.4.0"),
         "mcp" => mcp::serve_stdio(),
+        "install-app" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let path = rest.iter().find(|a| !a.starts_with('-') && *a != &target).unwrap_or_else(|| die("Missing app path"));
+            let plat = detect_platform(&target, plat_flag.as_deref());
+            match diag::install_app(plat, &target, path) { Ok(m) => println!("{}", m), Err(e) => die(&e) }
+        }
+        "launch-app" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let app_id = rest.iter().find(|a| !a.starts_with('-') && *a != &target).unwrap_or_else(|| die("Missing app_id"));
+            let plat = detect_platform(&target, plat_flag.as_deref());
+            match diag::launch_app(plat, &target, app_id) { Ok(m) => println!("{}", m), Err(e) => die(&e) }
+        }
+        "terminate-app" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let app_id = rest.iter().find(|a| !a.starts_with('-') && *a != &target).unwrap_or_else(|| die("Missing app_id"));
+            let plat = detect_platform(&target, plat_flag.as_deref());
+            match diag::terminate_app(plat, &target, app_id) { Ok(m) => println!("{}", m), Err(e) => die(&e) }
+        }
+        "list-apps" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let plat = detect_platform(&target, plat_flag.as_deref());
+            match diag::list_apps(plat, &target) { Ok(m) => println!("{}", m), Err(e) => die(&e) }
+        }
+        "clipboard" => {
+            let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
+            let txt = flag_val(rest, &["--set", "--text"]);
+            let plat = detect_platform(&target, plat_flag.as_deref());
+            match diag::clipboard(plat, &target, txt.as_deref()) { Ok(m) => println!("{}", m), Err(e) => die(&e) }
+        }
         "map" => {
             let action = rest.first().map(|s| s.as_str()).unwrap_or("list");
             match action {

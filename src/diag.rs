@@ -174,3 +174,112 @@ pub fn fetch_logs(
         Ok(format!("{}{}", header, tail.join("\n")))
     }
 }
+
+// MARK: - App Lifecycle & Clipboard (supports iOS Simulator + Android Emulator & Physical USB/Wi-Fi Devices)
+
+pub fn install_app(platform: &str, target: &str, app_path: &str) -> Result<String, String> {
+    let t0 = Instant::now();
+    let out = if platform == "ios" {
+        Command::new("/usr/bin/xcrun").args(["simctl", "install", target, app_path]).output()
+    } else {
+        Command::new(find_adb()).args(["-s", target, "install", "-r", app_path]).output()
+    }.map_err(|e| format!("install_app failed: {}", e))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(format!("Installed {} on {} in {} ms", app_path, target, t0.elapsed().as_millis()))
+}
+
+pub fn launch_app(platform: &str, target: &str, app_id: &str) -> Result<String, String> {
+    let t0 = Instant::now();
+    if platform == "ios" {
+        let out = Command::new("/usr/bin/xcrun").args(["simctl", "launch", target, app_id]).output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+    } else {
+        crate::android::launch(target, app_id)?;
+    }
+    Ok(format!("Launched {} on {} in {} ms", app_id, target, t0.elapsed().as_millis()))
+}
+
+pub fn terminate_app(platform: &str, target: &str, app_id: &str) -> Result<String, String> {
+    let out = if platform == "ios" {
+        Command::new("/usr/bin/xcrun").args(["simctl", "terminate", target, app_id]).output()
+    } else {
+        Command::new(find_adb()).args(["-s", target, "shell", "am", "force-stop", app_id]).output()
+    }.map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(format!("Terminated {} on {}", app_id, target))
+}
+
+pub fn list_apps(platform: &str, target: &str) -> Result<String, String> {
+    if platform == "ios" {
+        let out = Command::new("/usr/bin/xcrun").args(["simctl", "listapps", target]).output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut ids: Vec<String> = Vec::new();
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with("CFBundleIdentifier = ") {
+                let id = t.trim_start_matches("CFBundleIdentifier = ").trim_end_matches(';').trim_matches('"');
+                if !id.starts_with("com.apple.") {
+                    ids.push(id.to_string());
+                }
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        Ok(if ids.is_empty() { "(no 3rd-party apps installed)".into() } else { ids.join("\n") })
+    } else {
+        let out = Command::new(find_adb()).args(["-s", target, "shell", "pm", "list", "packages", "-3"]).output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        let pkgs: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("package:").map(|s| s.to_string()))
+            .collect();
+        Ok(if pkgs.is_empty() { "(no 3rd-party packages installed)".into() } else { pkgs.join("\n") })
+    }
+}
+
+pub fn clipboard(platform: &str, target: &str, set_text: Option<&str>) -> Result<String, String> {
+    if platform == "ios" {
+        if let Some(txt) = set_text {
+            let mut child = Command::new("/usr/bin/xcrun")
+                .args(["simctl", "pbcopy", target])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                let _ = stdin.write_all(txt.as_bytes());
+            }
+            let _ = child.wait();
+            Ok(format!("Clipboard set ({} bytes)", txt.len()))
+        } else {
+            let out = Command::new("/usr/bin/xcrun").args(["simctl", "pbpaste", target]).output()
+                .map_err(|e| e.to_string())?;
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        }
+    } else if let Some(txt) = set_text {
+        let _ = Command::new(find_adb())
+            .args(["-s", target, "shell", "cmd", "clipboard", "set", "text", txt])
+            .status();
+        Ok(format!("Clipboard set ({} bytes)", txt.len()))
+    } else {
+        let out = Command::new(find_adb())
+            .args(["-s", target, "shell", "cmd", "clipboard", "get"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+}

@@ -2,12 +2,12 @@
 
 **Zero-dependency native UI automation CLI, E2E flow runner, and MCP server for iOS Simulator & Android Emulator.**
 
-One **`625 KB`** single binary built in pure Rust + a tiny Objective-C bridge (`zero crates`, `no Node.js`, `no Python`, `no JVM`, `no FBSimulatorControl`, `no idb`).
+One **`674 KB`** single binary built in pure Rust + a tiny Objective-C bridge (`zero crates`, `no Node.js`, `no Python`, `no JVM`, `no FBSimulatorControl`, `no idb`).
 
 - **iOS Simulator:** Direct `CoreSimulator.framework` + `SimulatorKit.framework` (`IndigoHID`) with a resident Unix-socket daemon (`yubi serve`) — **`49.9 ms` taps** (**134x faster than XCTest**). *(Tested on standard single-display iOS Simulators such as iPhone 16; multi-display foldable simulators are not yet supported.)*
-- **Android Emulator:** Direct **ADB Wire Protocol over TCP (`127.0.0.1:5037`)** + persistent-shell daemon (`yubi serve`) — **`14.7 ms` taps**, **`6.5 ms` typing**, zero `adb` subprocess.
-- **Maestro-Compatible YAML Flows & Batch Runner:** Run `.flow` or Maestro-subset `.yaml` (`appId`, `launchApp`, `clearState`, `tapOn`, `inputText`, `swipe`, `pressKey`, `openLink`, `waitForAnimationToEnd`, `assertVisible`, `assertNotVisible`, `takeScreenshot`, `runFlow`, `${ENV_VAR}`) with `yubi test <dir/> --junit report.xml`.
-- **Native MCP Server (`yubi mcp`):** Built-in JSON-RPC 2.0 stdio server exposing **11 native tools** (`yubi_devices`, `yubi_tap` by `x/y`/`@eN`/`label`, `yubi_swipe`, `yubi_type`, `yubi_button`, `yubi_describe_ui`, `yubi_screenshot`, `yubi_logs` with lossless `/tmp` backup, `yubi_sentei`, `yubi_wait_idle`, `yubi_open_url`) to Claude Code, Cursor, or Antigravity with **`3.49 ms`** cold startup (`3.09 ms` min).
+- **Android Emulator & Physical Devices (USB / Wi-Fi):** Direct **ADB Wire Protocol over TCP (`127.0.0.1:5037`)** + persistent-shell daemon (`yubi serve`) — **`14.7 ms` taps**, **`6.5 ms` typing**, zero `adb` subprocess.
+- **Maestro-Compatible YAML v2 & Batch Runner:** Run `.flow` or Maestro `.yaml` (`appId`, `launchApp`, `stopApp`, `clearState`, `tapOn`, `inputText`, `swipe`, `%` coordinates, `scroll`, `scrollUntilVisible`, `repeat`, `extendedWaitUntil`, `pressKey`, `back`, `openLink`, `waitForAnimationToEnd`, `assertVisible` w/ smart auto-retry, `assertNotVisible`, `takeScreenshot`, `runFlow`, `${ENV_VAR}`) with `yubi test <dir/> --junit report.xml` — **14.1× faster than Maestro**.
+- **Native MCP Server (`yubi mcp`):** Built-in JSON-RPC 2.0 stdio server exposing **18 native tools** (`yubi_devices`, `yubi_tap`, `yubi_swipe`, `yubi_type`, `yubi_button`, `yubi_describe_ui`, `yubi_screenshot`, `yubi_logs`, `yubi_sentei`, `yubi_map`, `yubi_wait_idle`, `yubi_open_url`, `yubi_install_app`, `yubi_launch_app`, `yubi_terminate_app`, `yubi_list_apps`, `yubi_flow`, `yubi_clipboard`) to Claude Code, Cursor, or Antigravity with **`4.76 ms`** cold startup (`3.51 ms` min).
 - **Sentei (剪定) Simulator Pruning (`yubi slim` / `yubi sentei`):** Live `launchctl disable` + `remove` across 4 parallel threads (no reboot needed), pre-boot `disabled.plist` for shutdown iOS simulators, `--profile yubi` (also disables `testmanagerd`/`xctestd` since `yubi` uses direct IndigoHID), Android bloatware slimming + QuickBoot golden snapshot (`--save-snapshot`), and automatic before→after RSS RAM telemetry.
 
 ---
@@ -28,9 +28,9 @@ One **`625 KB`** single binary built in pure Rust + a tiny Objective-C bridge (`
 
 | Metric | **`yubi`** (Rust) | **`akayubi`** (Blood) | **AXe 2.3.0** (Swift) | **`mobile-mcp`** (Node) | **Maestro** (JVM) | **XCTest** (Apple) |
 |---|---:|---:|---:|---:|---:|---:|
-| **Disk Footprint** | **`640 KB`** | **`512 KB`** | `91.8 MB` (**147×**) | `104.3 MB` (+Node, **167×**) | `378.3 MB` (+JVM, **605×**) | Xcode |
+| **Disk Footprint** | **`674 KB`** | **`512 KB`** | `91.8 MB` (**139×**) | `104.3 MB` (+Node, **158×**) | `378.3 MB` (+JVM, **575×**) | Xcode |
 | **CLI Cold Startup** | **`4.55 ms`** | **`4.71 ms`** | `25.15 ms` (**5.5×**) | — | `2,694.33 ms` (**592×**) | — |
-| **MCP Cold Init + `tools/list`** | **`6.24 ms`** (12 tools) | — | — | `151.22 ms` (37 tools, **24.2×**) | `1,158.06 ms` (10 tools, **185.6×**) | — |
+| **MCP Cold Init + `tools/list`** | **`4.76 ms`** (18 tools) | — | — | `151.22 ms` (37 tools, **31.8×**) | `1,158.06 ms` (10 tools, **243×**) | — |
 | **Live iOS 27.2 `tap` (headless)** | **`51.9 ms`** (daemon) | **`306.5 ms`** (1-shot) | *Failed* (`Display info timeout`) | — | — | `6,685 ms` (**129×**) |
 | **Live iOS 27.2 `swipe` (headless)** | **`309.7 ms`** (daemon) | — | *Failed* (`Inconsistent layout`) | — | — | — |
 | **Live Android `.yaml` Flow** *(same file)* | **`1.23 s`** (`1,229 ms`) | — | *iOS only* | — | `17.34 s` (`17,338 ms`, **14.1×**) | *iOS only* |
