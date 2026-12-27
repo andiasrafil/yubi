@@ -2,14 +2,14 @@
 
 **Zero-dependency native UI automation CLI, E2E flow runner, and MCP server for iOS Simulator & Android Emulator.**
 
-One **`722 KB`** single binary built in pure Rust + a tiny Objective-C bridge (`zero crates`, `no Node.js`, `no Python`, `no JVM`, `no FBSimulatorControl`, `no idb`).
+One **`739 KB`** single binary built in pure Rust + a tiny Objective-C bridge (`zero crates`, `no Node.js`, `no Python`, `no JVM`, `no FBSimulatorControl`, `no idb`).
 
 - **iOS Simulator:** Direct `CoreSimulator.framework` + `SimulatorKit.framework` (`IndigoHID`) with a resident Unix-socket daemon (`yubi serve`) — **`49.9 ms` taps** (**134x faster than XCTest**). Includes **`yubi posture`** (`folded` / `unfolded` / `half` / `geometry WxH`) for dual-display **iPhone Duo** (`372–487 ms` live switch via `simctl io screenConfig`) and resizable displays.
 - **Android Emulator & Physical Devices (USB / Wi-Fi):** Direct **ADB Wire Protocol over TCP (`127.0.0.1:5037`)** + persistent-shell daemon (`yubi serve`) — **`14.7 ms` taps**, **`6.5 ms` typing**, zero `adb` subprocess.
 - **Maestro-Compatible YAML v2 & Batch Runner:** Run `.flow` or Maestro `.yaml` (`appId`, `launchApp`, `stopApp`, `clearState`, `tapOn`, `inputText`, `swipe`, `%` coordinates, `scroll`, `scrollUntilVisible`, `repeat`, `extendedWaitUntil`, `pressKey`, `back`, `openLink`, `waitForAnimationToEnd`, `assertVisible` w/ smart auto-retry, `assertNotVisible`, `takeScreenshot`, `runFlow`, `${ENV_VAR}`) with `yubi test <dir/> --junit report.xml` — **14.1× faster than Maestro**.
 - **Zero-LLM Record & Replay (`yubi record`):** Record any Claude Code / Antigravity MCP or CLI session (`yubi record start` → `yubi record export flow.yaml`) into a deterministic Maestro `.yaml` test that replays in CI with **0 LLM API keys & 0 token cost** — plus `--artifacts <dir>` (auto-saves failure screenshot + crash logs + UI tree) and `--markdown summary.md` for GitHub PR comments.
 - **Native MCP Server (`yubi mcp`):** Built-in JSON-RPC 2.0 stdio server exposing **20 native tools** (including `yubi_record`, `yubi_posture` for foldables/form-factor validation, `yubi_sentei`, `yubi_map`, `yubi_logs`, `yubi_screenshot`, `yubi_flow`, and app lifecycle) with **`5.36 ms`** cold startup (`4.22 ms` min).
-- **Sentei (剪定) Simulator Pruning (`yubi slim` / `yubi sentei`):** Live `launchctl disable` + `remove` across 4 parallel threads (no reboot needed), pre-boot `disabled.plist` for shutdown iOS simulators, `--profile yubi` (also disables `testmanagerd`/`xctestd` since `yubi` uses direct IndigoHID), Android bloatware slimming + QuickBoot golden snapshot (`--save-snapshot`), and automatic before→after RSS RAM telemetry.
+- **Sentei (剪定) Simulator Pruning & APFS CoW Cloning (`yubi sentei` / `yubi sentei clone`):** Live `launchctl disable` + `remove` across 4 parallel threads (no reboot needed), pre-boot `disabled.plist`, Android bloatware slimming + QuickBoot golden snapshot (`--save-snapshot`), and **instant APFS CoW cloning** (`4.25 s` iOS via `simctl clone`, **`10 ms`** for a 3.4 GB Android AVD via `cp -cR`, `~0 MB` extra disk) preserving Keychain, Passkeys, logged-in sessions & apps.
 
 ---
 

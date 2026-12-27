@@ -83,7 +83,7 @@ fn tools_schema() -> &'static str {
 {"name":"yubi_screenshot","description":"Capture PNG screenshot of iOS Simulator or Android Emulator","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"path":{"type":"string"}},"required":["target"]}},
 {"name":"yubi_map","description":"Save, list, or navigate to a saved semantic feature map (.yubi/maps)","inputSchema":{"type":"object","properties":{"action":{"type":"string"},"feature":{"type":"string"},"target":{"type":"string"},"deep_link":{"type":"string"}},"required":["action"]}},
 {"name":"yubi_logs","description":"Fetch recent error/crash logs for target simulator or emulator (saves full lossless log to /tmp)","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"app":{"type":"string"},"lines":{"type":"number"},"errors_only":{"type":"boolean"}},"required":["target"]}},
-{"name":"yubi_sentei","description":"Prune non-core simulator daemons or Android bloatware to cut RAM (live, no reboot)","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"profile":{"type":"string"},"keep":{"type":"string"},"off":{"type":"boolean"}},"required":["target"]}},
+{"name":"yubi_sentei","description":"Prune non-core simulator daemons or Android bloatware to cut RAM, or APFS CoW clone a simulator/AVD preserving Keychain & Passkeys (set clone_name)","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"profile":{"type":"string"},"keep":{"type":"string"},"off":{"type":"boolean"},"clone_name":{"type":"string"},"shutdown":{"type":"boolean"}},"required":["target"]}},
 {"name":"yubi_wait_idle","description":"Wait until screen pixels stabilize","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"timeout":{"type":"number"}},"required":["target"]}},
 {"name":"yubi_open_url","description":"Open deep link URL on target","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"url":{"type":"string"}},"required":["target","url"]}},
 {"name":"yubi_install_app","description":"Install .app bundle (iOS) or .apk (Android emulator / USB/Wi-Fi device)","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"path":{"type":"string"}},"required":["target","path"]}},
@@ -185,6 +185,10 @@ fn handle_tool_call(req: &str) -> Result<String, String> {
             diag::fetch_logs(plat, &target, app.as_deref(), lines, errors_only)
         }
         "yubi_sentei" => {
+            if let Some(cname) = extract_str(req, "clone_name") {
+                let sd = req.contains("\"shutdown\":true");
+                return slim::clone_simulator(plat, &target, &cname, sd);
+            }
             let profile = extract_str(req, "profile").unwrap_or_else(|| "yubi".into());
             let keep = extract_str(req, "keep");
             let off = req.contains("\"off\":true");

@@ -541,3 +541,133 @@ fn run_android_slim(
     );
     Ok(())
 }
+
+// MARK: - Sentei Clone (APFS Copy-on-Write Simulator & AVD Cloning — preserves Keychain, Passkeys & Sessions)
+
+pub fn clone_simulator(
+    platform: &str,
+    target: &str,
+    new_name: &str,
+    auto_shutdown: bool,
+) -> Result<String, String> {
+    let t0 = Instant::now();
+    if new_name.trim().is_empty() {
+        return Err("Missing --name for cloned simulator/AVD".into());
+    }
+
+    if platform == "ios" {
+        if is_ios_booted(target) {
+            if auto_shutdown {
+                let _ = Command::new("/usr/bin/xcrun")
+                    .args(["simctl", "shutdown", target])
+                    .status();
+            } else {
+                return Err(format!(
+                    "Source simulator {} is currently Booted. Shut it down first or pass --shutdown.",
+                    target
+                ));
+            }
+        }
+        let out = Command::new("/usr/bin/xcrun")
+            .args(["simctl", "clone", target, new_name])
+            .output()
+            .map_err(|e| format!("Failed running xcrun simctl clone: {}", e))?;
+        if !out.status.success() {
+            return Err(format!(
+                "simctl clone failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let new_udid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+
+        // Also copy Sentei slim record so `--off` restore works identically on the clone
+        let src_rec = slim_record_path(target);
+        if src_rec.exists() && !new_udid.is_empty() {
+            let _ = fs::copy(&src_rec, slim_record_path(&new_udid));
+        }
+
+        Ok(format!(
+            "Cloned iOS simulator '{}' -> '{}' (UDID: {}) via APFS CoW in {} ms (preserves Keychain, Passkeys, installed apps & Sentei state)",
+            target,
+            new_name,
+            new_udid,
+            t0.elapsed().as_millis()
+        ))
+    } else {
+        // Android AVD clone via macOS APFS CoW (`cp -cR`)
+        let avd_root = home_dir().join(".android/avd");
+        let src_dir = avd_root.join(format!("{}.avd", target));
+        let src_ini = avd_root.join(format!("{}.ini", target));
+        if !src_dir.exists() || !src_ini.exists() {
+            return Err(format!(
+                "Source Android AVD '{}' not found in {}",
+                target,
+                avd_root.display()
+            ));
+        }
+        let safe_new: String = new_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let dst_dir = avd_root.join(format!("{}.avd", safe_new));
+        let dst_ini = avd_root.join(format!("{}.ini", safe_new));
+        if dst_dir.exists() || dst_ini.exists() {
+            return Err(format!("Target AVD '{}' already exists", safe_new));
+        }
+
+        // APFS Copy-on-Write clone on macOS (`cp -cR`), fallback to standard `cp -R` on non-APFS
+        let st = Command::new("/bin/cp")
+            .args(["-cR", &src_dir.to_string_lossy(), &dst_dir.to_string_lossy()])
+            .status()
+            .map_err(|e| format!("Failed cloning AVD directory: {}", e))?;
+        if !st.success() {
+            let st2 = Command::new("/bin/cp")
+                .args(["-R", &src_dir.to_string_lossy(), &dst_dir.to_string_lossy()])
+                .status()
+                .map_err(|e| format!("Fallback cp -R failed: {}", e))?;
+            if !st2.success() {
+                return Err("Failed copying Android AVD directory".into());
+            }
+        }
+
+        // Write updated <new>.ini pointing to cloned .avd directory
+        let ini_text = fs::read_to_string(&src_ini).map_err(|e| e.to_string())?;
+        let patched_ini = ini_text.replace(
+            &format!("{}.avd", target),
+            &format!("{}.avd", safe_new),
+        );
+        fs::write(&dst_ini, patched_ini).map_err(|e| e.to_string())?;
+
+        // Patch avd.ini.displayname / AvdId inside config.ini
+        let cfg_path = dst_dir.join("config.ini");
+        if let Ok(cfg) = fs::read_to_string(&cfg_path) {
+            let patched = cfg
+                .lines()
+                .map(|l| {
+                    if l.starts_with("AvdId=") {
+                        format!("AvdId={}", safe_new)
+                    } else if l.starts_with("avd.ini.displayname=") {
+                        format!("avd.ini.displayname={}", new_name)
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n") + "\n";
+            let _ = fs::write(&cfg_path, patched);
+        }
+
+        // Remove stale lock files so cloned AVD boots immediately
+        for lock in ["hardware-qemu.ini.lock", "multiinstance.lock", "read-snapshot.txt"] {
+            let _ = fs::remove_file(dst_dir.join(lock));
+        }
+
+        Ok(format!(
+            "Cloned Android AVD '{}' -> '{}' ({}) via APFS CoW in {} ms (preserves accounts, passkeys, apps & QuickBoot snapshots)",
+            target,
+            safe_new,
+            dst_dir.display(),
+            t0.elapsed().as_millis()
+        ))
+    }
+}

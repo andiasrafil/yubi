@@ -63,6 +63,7 @@ fn main() {
         println!("  serve  -t <TARGET>                                      Start resident daemon (iOS HID / Android sh)");
         println!("  stop   -t <TARGET>                                      Stop resident daemon");
         println!("  slim   -t <TARGET> [--profile yubi|standard] [--off]    Sentei (剪定) simulator pruning (alias: sentei)");
+        println!("  sentei clone -t <UDID|AVD> --name <NEW> [--shutdown]    APFS CoW clone simulator/AVD (keeps Passkeys & Keychain)");
         println!("  mcp                                                     Start native JSON-RPC 2.0 MCP stdio server");
         return;
     }
@@ -193,6 +194,18 @@ fn main() {
             }
         }
         "slim" | "sentei" => {
+            if rest.first().map(|s| s.as_str()) == Some("clone") {
+                let sub_rest = &rest[1..];
+                let target = flag_val(sub_rest, &["--target", "-t", "--udid", "-u", "--avd"]).unwrap_or_else(|| die("Usage: yubi sentei clone -t <UDID|AVD> --name <NewName> [--platform ios|android] [--shutdown]"));
+                let name = flag_val(sub_rest, &["--name", "-n"]).unwrap_or_else(|| die("Missing --name <NewName>"));
+                let plat = detect_platform(&target, plat_flag.as_deref());
+                let auto_sd = sub_rest.iter().any(|a| a == "--shutdown");
+                match slim::clone_simulator(plat, &target, &name, auto_sd) {
+                    Ok(m) => println!("{}", m),
+                    Err(e) => die(&e),
+                }
+                return;
+            }
             let target = flag_val(rest, &["--target", "-t", "--udid", "-u", "--serial", "-s"]).unwrap_or_else(|| die("Missing --target"));
             let plat = detect_platform(&target, plat_flag.as_deref());
             let profile = flag_val(rest, &["--profile"]).unwrap_or_else(|| "yubi".into());
