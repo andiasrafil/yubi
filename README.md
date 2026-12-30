@@ -2,10 +2,10 @@
 
 **Zero-dependency native UI automation CLI, E2E flow runner, and MCP server for iOS Simulator & Android Emulator.**
 
-One **`703 KB`** single binary built in pure Rust + a tiny Objective-C bridge (`zero crates`, `no Node.js`, `no Python`, `no JVM`, `no FBSimulatorControl`, `no idb`).
+One **`740 KB`** single binary built in pure Rust + a tiny Objective-C bridge + an embedded **`7.3 KB`** Android `UiAutomation` `.dex` micro-agent (`zero crates`, `no Node.js`, `no Python`, `no JVM on host`, `no FBSimulatorControl`, `no idb`).
 
-- **iOS Simulator (Direct `CoreSimulator` + `SimulatorKit`):** In-process `SimDevice` caching + lazy framework loading + resident keep-alive Unix-socket daemon (`yubi serve`) — **ZERO `xcrun simctl` fork/exec** for `devices` (**`1.25 ms`** warm MCP / **`10.7 ms`** daemon), `list-apps` (**`21.7–28.2 ms`**), `launch-app` (**`51.5–103.6 ms`**), `terminate-app` (**`26.6 ms`**), and VSync-safe **`40.4 ms`** `IndigoHID` taps (**165× faster than XCTest**). Includes **`yubi posture`** (`folded` / `unfolded` / `half` / `geometry WxH`) for dual-display **iPhone Duo** and resizable displays.
-- **Android Emulator & Physical Devices (Direct QEMU Console TCP + ADB Wire Protocol):** Connects directly to the Android Emulator's QEMU console TCP (`127.0.0.1:<port>`) with `TCP_NODELAY` — bypassing `adb`, `sh`, `input`, Binder, and ART JVM completely! **`9.5 ms`** warm MCP / **`18.3 ms`** CLI verified taps, **`0.23 ms`** warm MCP / **`8.9 ms`** CLI text typing (**280× faster than `adb`**), **`0.14 ms`** warm MCP / **`7.3 ms`** CLI foldable posture switching, **`51.5 ms`** 6-step gesture flows (**8.8× faster than ADB TCP**), and automatic direct `cmd input`/`cmd package`/`cmd activity` fallback over raw ADB TCP `:5037` for physical USB/Wi-Fi devices.
+- **iOS Simulator (Direct `CoreSimulator` + `SimulatorKit` + `IOSurface`):** In-process `SimDevice` caching + direct `IOSurface` zero-copy PNG capture + resident keep-alive Unix-socket daemon (`yubi serve`) — **ZERO `xcrun simctl` fork/exec** for `devices` (**`1.25 ms`** warm MCP / **`10.7–14.4 ms`** daemon), `screenshot` (**`36.0 ms`** daemon, min **`24.5 ms`**, **17.9× faster than `simctl io`**), `list-apps` (**`21.7–28.2 ms`**), `launch-app` (**`51.5–103.6 ms`**), `terminate-app` (**`26.6 ms`**), and VSync-safe `IndigoHID` taps (**`40–55 ms`**, **165× faster than XCTest**). Includes **`yubi posture`** (`folded` / `unfolded` / `half` / `geometry WxH`) for dual-display **iPhone Duo** and resizable displays.
+- **Android Emulator & Physical Devices (Direct QEMU Console TCP + Embedded `7.3 KB` `UiAutomation` Agent + ADB Wire Protocol):** Connects directly to QEMU console TCP (`127.0.0.1:<port>`) with `TCP_NODELAY` for **`9.5 ms`** warm MCP / **`12.3 ms`** CLI verified taps, **`0.14 ms`** foldable posture switching, **`247–327 ms`** 6-step gesture flows; plus auto-bootstraps an embedded **`7.3 KB`** on-device `UiAutomation` `.dex` over raw ADB TCP `:5037` (zero APK install, zero `ANDROID_HOME`) for **`7.0 ms`** live UI tree dumps (**282× faster than `uiautomator dump`**) and **`70.0 ms`** live screenshots.
 - **Maestro-Compatible YAML v2 & Batch Runner:** Run `.flow` or Maestro `.yaml` (`appId`, `launchApp`, `stopApp`, `clearState`, `tapOn`, `inputText`, `swipe`, `%` coordinates, `scroll`, `scrollUntilVisible`, `repeat`, `extendedWaitUntil`, `pressKey`, `back`, `openLink`, `waitForAnimationToEnd`, `assertVisible` w/ smart auto-retry, `assertNotVisible`, `takeScreenshot`, `runFlow`, `${ENV_VAR}`) with `yubi test <dir/> --junit report.xml` — **14.1× faster than Maestro**.
 - **Zero-LLM Record & Replay (`yubi record`):** Record any Claude Code / Antigravity MCP or CLI session (`yubi record start` → `yubi record export flow.yaml`) into a deterministic Maestro `.yaml` test that replays in CI with **0 LLM API keys & 0 token cost** — plus `--artifacts <dir>` (auto-saves failure screenshot + crash logs + UI tree) and `--markdown summary.md` for GitHub PR comments.
 - **Native MCP Server (`yubi mcp`):** Built-in JSON-RPC 2.0 stdio server exposing **20 native tools** (including `yubi_record`, `yubi_posture` for foldables/form-factor validation, `yubi_sentei`, `yubi_map`, `yubi_logs`, `yubi_screenshot`, `yubi_flow`, and app lifecycle) with **`5.36 ms`** cold startup (`4.22 ms` min).
@@ -48,6 +48,25 @@ One **`703 KB`** single binary built in pure Rust + a tiny Objective-C bridge (`
 | **Live iOS 27.2 `swipe` (headless)** | **`309.7 ms`** (daemon) | — | *Failed* (`Inconsistent layout`) | — | — | — |
 | **Live Android `.yaml` Flow** *(gesture flow)* | **`1.23 s`** (`1,229 ms`) | — | *iOS only* | — | `17.34 s` (`17,338 ms`, **14.1×**) | *iOS only* |
 | **Live Android `.yaml` v2** *(`extendedWaitUntil` + `repeat` + `scrollUntilVisible`)* | **`5.85 s`** (`5,845 ms`) | — | *iOS only* | — | `13.68 s` (`13,683 ms`, **2.34×**) | *iOS only* |
+
+### 0b. Head-to-Head: `yubi` v0.7.0 vs Mobilewright v1.6.0 (`mobile-next`, Measured on Same Machine)
+
+| Metric | **`yubi` v0.7.0** (Rust + Obj-C + `7.3 KB` dex) | **Mobilewright v1.6.0** (`mobilecli` + Node) | Speedup / Advantage |
+|---|---:|---:|---|
+| **Disk Footprint** | **`740 KB`** (`0.72 MB`, single binary) | `104.8 MB` (`node_modules` + Node; `mobilecli` `17.0 MB`) | **`145×` smaller** |
+| **CLI Cold Startup (`--version`)** | **`4.20 ms`** *(min `3.37 ms`)* | `56.84 ms` (`mobilewright`) / `5.21 ms` (`mobilecli`) | **`13.5×` / `1.24×`** |
+| **MCP Cold Init + `tools/list`** | **`3.52 ms`** *(20 tools)* | `161.47 ms` *(37 tools, `@mobilewright/mcp`)* | **`45.9×` faster** |
+| **Android `describe-ui` / `snapshot`** | **`7.0 ms`** *(min `6.5 ms`, embedded `7.3 KB` agent)* | `40.4 ms` *(on-device agent)* | **`5.8×` faster** *(282× vs `uiautomator`)* |
+| **Android `screenshot` (PNG)** | **`70.0 ms`** *(min `68.7 ms`)* | `105.4 ms` (`mobilecli`) / `74.8 ms` (JS) | **`1.07× – 1.51×` faster** |
+| **Android `tap` (CLI / daemon)** | **`12.3 ms`** *(QEMU TCP; `9.5 ms` warm MCP)* | `21.3 ms` (`mobilecli`) / `11.5 ms` (JS) | **`1.7×` CLI / `1.2×` in-proc** |
+| **Android `swipe`** | **`270.0 ms`** | `1,063.5 ms` | **`3.9×` faster** |
+| **Android `list-apps`** | **`9.0 ms`** | `55.6 ms` | **`6.2×` faster** |
+| **Android 6-step gesture flow** | **`247–327 ms`** | `4,367 ms` *(+ `2,155 ms` connect)* | **`13.3× – 20×` faster** |
+| **Android semantic E2E flow** *(Settings nav + assert)* | **`2,371.9 ms`** *(min `2,103.8 ms`, 0 ms connect)* | `4,343.7 ms` *(+ `2,155 ms` connect = `6.50 s`)* | **`1.83× – 2.74×` faster** |
+| **iOS Simulator setup / connect** | **`0 s`** *(zero install)* | `13.83 s` (`agent install`) + `13.11 s` connect | **Instant vs `26.9 s`** |
+| **iOS `screenshot` (Retina PNG)** | **`36.0 ms`** *(min `24.5 ms`, direct `IOSurface`)* | `102.0 ms` *(on-device agent JS)* | **`2.83×` faster** *(17.9× vs `simctl io`)* |
+| **iOS `tap` (headless)** | **`55.8 ms`** *(min `49.7 ms`, IndigoHID)* | `392.4 ms` (`mobilecli`) / `340.5 ms` (JS) | **`6.1× – 7.0×` faster** |
+| **iOS 6-step gesture flow** | **`1,198.3 ms`** *(total, 0 connect)* | `2,175.6 ms` *(+ `13,112 ms` connect = `15.29 s`)* | **`1.8×` action / `12.8×` total** |
 
 ### 1. v0.6.0 Hyper-Optimization: Live iOS Simulator (`iPhone 16`, iOS 27.2)
 

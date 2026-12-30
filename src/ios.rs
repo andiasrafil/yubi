@@ -28,6 +28,7 @@ extern "C" {
     fn sim_terminate_app(udid: *const c_char, bundle_id: *const c_char, err_out: *mut *mut c_char) -> c_int;
     fn sim_open_url(udid: *const c_char, url: *const c_char, err_out: *mut *mut c_char) -> c_int;
     fn sim_install_app(udid: *const c_char, app_path: *const c_char, err_out: *mut *mut c_char) -> c_int;
+    fn sim_screenshot(udid: *const c_char, out_path: *const c_char, display_name: *const c_char, err_out: *mut *mut c_char) -> c_int;
     fn sim_describe_ui_json(udid: *const c_char, err_out: *mut *mut c_char) -> *mut c_char;
     fn sim_free_str(p: *mut c_char);
 }
@@ -210,6 +211,28 @@ pub fn describe_direct(udid: &str) -> Result<String, String> {
     let ptr = unsafe { sim_describe_ui_json(c.as_ptr(), &mut err) };
     if ptr.is_null() { return Err(take_c_str(err)); }
     Ok(take_c_str(ptr))
+}
+
+pub fn screenshot_direct(udid: &str, out_path: &str, display: Option<&str>) -> Result<(), String> {
+    let cu = CString::new(udid).map_err(|e| e.to_string())?;
+    let cp = CString::new(out_path).map_err(|e| e.to_string())?;
+    let cd = CString::new(display.unwrap_or("")).map_err(|e| e.to_string())?;
+    let mut err: *mut c_char = std::ptr::null_mut();
+    let rc = unsafe { sim_screenshot(cu.as_ptr(), cp.as_ptr(), cd.as_ptr(), &mut err) };
+    if rc != 0 {
+        return Err(take_c_str(err));
+    }
+    Ok(())
+}
+
+pub fn screenshot(udid: &str, out_path: &str, display: Option<&str>) -> Result<(), String> {
+    let disp = display.unwrap_or("primary");
+    if let Some(res) = try_daemon(udid, &format!("SHOT {} {}", disp, out_path)) {
+        if res.is_ok() {
+            return Ok(());
+        }
+    }
+    screenshot_direct(udid, out_path, display)
 }
 
 pub fn tap(udid: &str, x: f64, y: f64) -> Result<(), String> {
@@ -449,6 +472,18 @@ pub fn serve(udid: &str) -> Result<(), String> {
                 }
                 "BUTTON" if parts.len() >= 2 => {
                     match button_direct(udid, parts[1]) {
+                        Ok(()) => { let _ = writeln!(stream, "OK"); }
+                        Err(e) => { let _ = writeln!(stream, "ERR {}", e); }
+                    }
+                }
+                "SHOT" if parts.len() >= 3 => {
+                    let disp = parts[1];
+                    let path = line
+                        .splitn(3, ' ')
+                        .nth(2)
+                        .unwrap_or("")
+                        .trim_end_matches(['\r', '\n']);
+                    match screenshot_direct(udid, path, if disp.is_empty() { None } else { Some(disp) }) {
                         Ok(()) => { let _ = writeln!(stream, "OK"); }
                         Err(e) => { let _ = writeln!(stream, "ERR {}", e); }
                     }

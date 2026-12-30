@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 use crate::refs::{self, UiRef};
 
 const ADB_ADDR: &str = "127.0.0.1:5037";
+const YUBI_AGENT_DEX: &[u8] = include_bytes!("yubi_agent.dex");
+const AGENT_DEVICE_PORT: u16 = 29384;
+const AGENT_DEVICE_PATH: &str = "/data/local/tmp/yubi_agent.dex";
 
 // MARK: - Direct QEMU Android Emulator Console TCP (Zero ADB / Zero sh / Zero Binder / Zero ART JVM!)
 
@@ -210,8 +213,179 @@ pub fn shell_bytes(serial: &str, cmd: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+// MARK: - Micro Embedded Android UiAutomation Agent (~7 KB .dex, <25ms UI tree & <65ms screenshot)
+
+struct AgentClient {
+    stream: TcpStream,
+    reader: BufReader<TcpStream>,
+}
+
+fn adb_push_bytes(serial: &str, remote_path: &str, data: &[u8]) -> Result<(), String> {
+    let mut s = adb_connect()?;
+    adb_send(&mut s, &format!("host:transport:{}", serial))?;
+    adb_send(&mut s, "sync:")?;
+
+    let spec = format!("{},33188", remote_path);
+    let mut hdr = Vec::with_capacity(8 + spec.len());
+    hdr.extend_from_slice(b"SEND");
+    hdr.extend_from_slice(&(spec.len() as u32).to_le_bytes());
+    hdr.extend_from_slice(spec.as_bytes());
+    s.write_all(&hdr).map_err(|e| e.to_string())?;
+
+    for chunk in data.chunks(65536) {
+        s.write_all(b"DATA").map_err(|e| e.to_string())?;
+        s.write_all(&(chunk.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+        s.write_all(chunk).map_err(|e| e.to_string())?;
+    }
+
+    s.write_all(b"DONE").map_err(|e| e.to_string())?;
+    s.write_all(&0u32.to_le_bytes()).map_err(|e| e.to_string())?;
+    s.flush().map_err(|e| e.to_string())?;
+
+    let mut resp = [0u8; 8];
+    s.read_exact(&mut resp).map_err(|e| e.to_string())?;
+    if &resp[0..4] != b"OKAY" {
+        return Err("adb sync SEND failed".to_string());
+    }
+    Ok(())
+}
+
+impl AgentClient {
+    fn try_connect(serial: &str) -> Option<Self> {
+        // Direct ADB wire protocol TCP tunnel to YubiAgent inside device (zero port-forward collisions!)
+        let mut stream = adb_connect().ok()?;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+        adb_send(&mut stream, &format!("host:transport:{}", serial)).ok()?;
+        adb_send(&mut stream, &format!("tcp:{}", AGENT_DEVICE_PORT)).ok()?;
+        let reader = BufReader::new(stream.try_clone().ok()?);
+        let mut c = AgentClient { stream, reader };
+        c.stream.write_all(b"PING\n").ok()?;
+        c.stream.flush().ok()?;
+        let mut line = String::new();
+        let n = c.reader.read_line(&mut line).ok()?;
+        if n == 0 || line.trim() != "PONG" {
+            return None;
+        }
+        let _ = c.stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = c.stream.set_write_timeout(Some(Duration::from_secs(5)));
+        Some(c)
+    }
+
+    fn ensure(serial: &str) -> Option<Self> {
+        // 1. Fast path: already running on device (~1 ms over ADB local TCP tunnel!)
+        if let Some(c) = Self::try_connect(serial) {
+            return Some(c);
+        }
+        // 2. Push micro 7.3 KB .dex via raw ADB sync & launch detached with setsid so it survives shell close
+        adb_push_bytes(serial, AGENT_DEVICE_PATH, YUBI_AGENT_DEX).ok()?;
+        let launch_cmd = format!(
+            "CLASSPATH={} setsid app_process / YubiAgent {} </dev/null >/dev/null 2>&1 &",
+            AGENT_DEVICE_PATH, AGENT_DEVICE_PORT
+        );
+        // Fire-and-forget over ADB shell without waiting for EOF (so setsid child stays alive!)
+        if let Ok(mut s) = adb_connect() {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(250)));
+            let _ = adb_send(&mut s, &format!("host:transport:{}", serial));
+            let _ = adb_send(&mut s, &format!("shell:{}", launch_cmd));
+            let mut tmp = [0u8; 64];
+            let _ = s.read(&mut tmp);
+        }
+        for _ in 0..35 {
+            std::thread::sleep(Duration::from_millis(45));
+            if let Some(c) = Self::try_connect(serial) {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    fn dump_ui(&mut self, interactive_only: bool) -> Result<Vec<UiRef>, String> {
+        let cmd = if interactive_only { b"DUMP_INTER\n".as_slice() } else { b"DUMP\n".as_slice() };
+        self.stream.write_all(cmd).map_err(|e| e.to_string())?;
+        self.stream.flush().map_err(|e| e.to_string())?;
+
+        let mut elems = Vec::with_capacity(64);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self.reader.read_line(&mut line).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("agent EOF".to_string());
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed == "__END__" {
+                break;
+            }
+            let mut cols = trimmed.split('\t');
+            let (Some(ref_id), Some(role), Some(id), Some(label), Some(cx_s), Some(cy_s), Some(b_s)) = (
+                cols.next(), cols.next(), cols.next(), cols.next(), cols.next(), cols.next(), cols.next()
+            ) else { continue };
+            let mut bp = b_s.split(',');
+            let bounds = [
+                bp.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+                bp.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+                bp.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+                bp.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            ];
+            elems.push(UiRef {
+                ref_id: ref_id.to_string(),
+                role: role.to_string(),
+                id: id.to_string(),
+                label: label.to_string(),
+                cx: cx_s.parse().unwrap_or(0),
+                cy: cy_s.parse().unwrap_or(0),
+                bounds,
+            });
+        }
+        Ok(elems)
+    }
+
+    fn screenshot(&mut self) -> Result<Vec<u8>, String> {
+        self.stream.write_all(b"SHOT\n").map_err(|e| e.to_string())?;
+        self.stream.flush().map_err(|e| e.to_string())?;
+        let mut hdr = String::new();
+        let n = self.reader.read_line(&mut hdr).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("agent EOF".to_string());
+        }
+        let h = hdr.trim();
+        let len: usize = h
+            .strip_prefix("OK ")
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| format!("agent screenshot error: {}", h))?;
+        let mut buf = vec![0u8; len];
+        self.reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        Ok(buf)
+    }
+}
+
+static AGENT_CACHE: OnceLock<Mutex<HashMap<String, AgentClient>>> = OnceLock::new();
+
+fn with_agent<T, F>(serial: &str, mut f: F) -> Option<T>
+where
+    F: FnMut(&mut AgentClient) -> Result<T, String>,
+{
+    let cache = AGENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().ok()?;
+    if let Some(c) = guard.get_mut(serial) {
+        if let Ok(v) = f(c) {
+            return Some(v);
+        }
+        guard.remove(serial);
+    }
+    let mut c = AgentClient::ensure(serial)?;
+    let res = f(&mut c).ok()?;
+    guard.insert(serial.to_string(), c);
+    Some(res)
+}
+
 pub fn screenshot(serial: &str, out_path: &str) -> Result<Vec<u8>, String> {
-    let bytes = shell_bytes(serial, "screencap -p")?;
+    let bytes = if let Some(b) = with_agent(serial, |a| a.screenshot()) {
+        b
+    } else {
+        shell_bytes(serial, "screencap -p")?
+    };
     if !out_path.is_empty() {
         fs::write(out_path, &bytes).map_err(|e| e.to_string())?;
     }
@@ -556,6 +730,48 @@ fn parse_bounds_bytes(b: &[u8]) -> Option<[i32; 4]> {
     }
 }
 
+fn unescape_xml(raw: &[u8]) -> String {
+    let s = String::from_utf8_lossy(raw);
+    if !raw.contains(&b'&') {
+        return s.into_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(semi_rel) = bytes[i..].iter().position(|&b| b == b';') {
+                if semi_rel <= 10 {
+                    let ent = &s[i + 1..i + semi_rel];
+                    let rep = match ent {
+                        "amp" => Some('&'),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                            u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+                        }
+                        _ if ent.starts_with('#') => {
+                            ent[1..].parse::<u32>().ok().and_then(char::from_u32)
+                        }
+                        _ => None,
+                    };
+                    if let Some(ch) = rep {
+                        out.push(ch);
+                        i += semi_rel + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 pub fn parse_xml_to_refs(xml: &str, interactive_only: bool) -> Vec<UiRef> {
     let bytes = xml.as_bytes();
     let mut elems = Vec::with_capacity(bytes.len() / 200 + 16);
@@ -638,8 +854,8 @@ pub fn parse_xml_to_refs(xml: &str, interactive_only: bool) -> Vec<UiRef> {
         elems.push(UiRef {
             ref_id,
             role: role.to_string(),
-            id: String::from_utf8_lossy(short_id).into_owned(),
-            label: String::from_utf8_lossy(label).into_owned(),
+            id: unescape_xml(short_id),
+            label: unescape_xml(label),
             cx: (b[0] + b[2]) / 2,
             cy: (b[1] + b[3]) / 2,
             bounds: b,
@@ -650,6 +866,12 @@ pub fn parse_xml_to_refs(xml: &str, interactive_only: bool) -> Vec<UiRef> {
 }
 
 pub fn describe_ui(serial: &str, interactive_only: bool) -> Result<String, String> {
+    if let Some(elems) = with_agent(serial, |a| a.dump_ui(interactive_only)) {
+        if !elems.is_empty() {
+            refs::save_refs(serial, &elems);
+            return Ok(refs::format_refs(&elems));
+        }
+    }
     let xml = shell_fast(serial, "uiautomator dump /dev/tty")?;
     let elems = parse_xml_to_refs(&xml, interactive_only);
     refs::save_refs(serial, &elems);

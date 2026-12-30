@@ -20,14 +20,16 @@ pub fn take_screenshot_bytes(platform: &str, target: &str, out_path: &str) -> Re
         } else {
             out_path.to_string()
         };
-        let st = process::Command::new("xcrun")
-            .args(["simctl", "io", target, "screenshot", &tmp])
-            .stdout(process::Stdio::null())
-            .stderr(process::Stdio::null())
-            .status()
-            .map_err(|e| e.to_string())?;
-        if !st.success() {
-            return Err("xcrun simctl io screenshot failed".to_string());
+        if ios::screenshot(target, &tmp, None).is_err() {
+            let st = process::Command::new("xcrun")
+                .args(["simctl", "io", target, "screenshot", &tmp])
+                .stdout(process::Stdio::null())
+                .stderr(process::Stdio::null())
+                .status()
+                .map_err(|e| e.to_string())?;
+            if !st.success() {
+                return Err("xcrun simctl io screenshot failed".to_string());
+            }
         }
         let bytes = fs::read(&tmp).map_err(|e| e.to_string())?;
         if out_path.is_empty() {

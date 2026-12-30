@@ -49,30 +49,33 @@ pub fn take_screenshot_display(
         .unwrap_or_else(|| format!("/tmp/yubi-shot-{}-{}.png", safe_name(target), ts));
 
     if platform == "ios" {
-        let mut args = vec!["io".to_string(), target.to_string(), "screenshot".to_string()];
-        if let Some(d) = display {
-            args.push(format!("--display={}", d));
-        }
-        args.push(path.clone());
-        let mut out = simctl_cmd()
-            .args(&args)
-            .output()
-            .map_err(|e| format!("Failed running simctl io: {}", e))?;
-        // Auto-fallback for dual-display iPhone Duo when no default display port exists
-        if !out.status.success() && display.is_none() {
-            let err_s = String::from_utf8_lossy(&out.stderr);
-            if err_s.contains("default") && err_s.contains("display") {
-                out = simctl_cmd()
-                    .args(["io", target, "screenshot", "--display=primary", &path])
-                    .output()
-                    .map_err(|e| format!("Failed running simctl io: {}", e))?;
+        // Ultra-fast in-process CoreSimulator IOSurface screenshot (~30-60 ms, zero xcrun/simctl fork!)
+        if crate::ios::screenshot(target, &path, display).is_err() {
+            let mut args = vec!["io".to_string(), target.to_string(), "screenshot".to_string()];
+            if let Some(d) = display {
+                args.push(format!("--display={}", d));
             }
-        }
-        if !out.status.success() {
-            return Err(format!(
-                "simctl screenshot failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+            args.push(path.clone());
+            let mut out = simctl_cmd()
+                .args(&args)
+                .output()
+                .map_err(|e| format!("Failed running simctl io: {}", e))?;
+            // Auto-fallback for dual-display iPhone Duo when no default display port exists
+            if !out.status.success() && display.is_none() {
+                let err_s = String::from_utf8_lossy(&out.stderr);
+                if err_s.contains("default") && err_s.contains("display") {
+                    out = simctl_cmd()
+                        .args(["io", target, "screenshot", "--display=primary", &path])
+                        .output()
+                        .map_err(|e| format!("Failed running simctl io: {}", e))?;
+                }
+            }
+            if !out.status.success() {
+                return Err(format!(
+                    "simctl screenshot failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
         }
     } else {
         let bytes = crate::android::screenshot(target, &path)?;

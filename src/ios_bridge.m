@@ -2,6 +2,8 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <IOSurface/IOSurface.h>
+#import <zlib.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <dlfcn.h>
@@ -40,6 +42,8 @@ static id g_deviceSet = nil;
 static NSMutableDictionary<NSString *, id> *g_devices = nil;
 static NSMutableDictionary<NSString *, NSValue *> *g_ptsCache = nil;
 static NSMutableDictionary<NSString *, id> *g_hidClients = nil;
+static NSMutableDictionary<NSString *, id> *g_displaySurfaces = nil;
+static NSMutableDictionary<NSString *, NSUUID *> *g_displayTokens = nil;
 
 static BOOL ensure_core_simulator(char **err_out) {
     if (g_csLoaded) return YES;
@@ -65,6 +69,8 @@ static BOOL ensure_core_simulator(char **err_out) {
     g_devices = [NSMutableDictionary dictionary];
     g_ptsCache = [NSMutableDictionary dictionary];
     g_hidClients = [NSMutableDictionary dictionary];
+    g_displaySurfaces = [NSMutableDictionary dictionary];
+    g_displayTokens = [NSMutableDictionary dictionary];
     g_csLoaded = YES;
     return YES;
 }
@@ -628,6 +634,240 @@ int sim_open_url(const char *udid, const char *url_c, char **err_out) {
             return -1;
         }
         return 0;
+    }
+}
+
+static void write_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)((v >> 24) & 0xFF);
+    p[1] = (uint8_t)((v >> 16) & 0xFF);
+    p[2] = (uint8_t)((v >> 8) & 0xFF);
+    p[3] = (uint8_t)(v & 0xFF);
+}
+
+static BOOL write_png_chunk(FILE *fp, const char type[4], const uint8_t *data, uint32_t len) {
+    uint8_t hdr[8];
+    write_be32(hdr, len);
+    memcpy(hdr + 4, type, 4);
+    if (fwrite(hdr, 1, 8, fp) != 8) return NO;
+    if (len > 0 && fwrite(data, 1, len, fp) != len) return NO;
+    uLong crc = crc32(0L, Z_NULL, 0);
+    crc = crc32(crc, (const Bytef *)type, 4);
+    if (len > 0) crc = crc32(crc, (const Bytef *)data, len);
+    uint8_t crc_be[4];
+    write_be32(crc_be, (uint32_t)crc);
+    return fwrite(crc_be, 1, 4, fp) == 4;
+}
+
+static BOOL encode_surface_png(IOSurfaceRef surf, const char *out_path, char **err_out) {
+    if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
+        if (err_out) *err_out = strdup("IOSurfaceLock failed");
+        return NO;
+    }
+    size_t w = IOSurfaceGetWidth(surf);
+    size_t h = IOSurfaceGetHeight(surf);
+    size_t bpr = IOSurfaceGetBytesPerRow(surf);
+    size_t bpe = IOSurfaceGetBytesPerElement(surf);
+    OSType fmt = IOSurfaceGetPixelFormat(surf);
+    const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(surf);
+
+    if (!base || w == 0 || h == 0 || bpe != 4) {
+        IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+        if (err_out) *err_out = strdup("Unsupported IOSurface pixel format");
+        return NO;
+    }
+
+    BOOL is_rgba = (fmt == 'RGBA' || fmt == 'ABGR');
+    size_t stride = 1 + w * 3;
+    size_t raw_len = stride * h;
+    uint8_t *raw = (uint8_t *)malloc(raw_len);
+    if (!raw) {
+        IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+        if (err_out) *err_out = strdup("OOM allocating raw scanlines");
+        return NO;
+    }
+
+    for (size_t y = 0; y < h; y++) {
+        const uint8_t *src = base + y * bpr;
+        uint8_t *dst = raw + y * stride;
+        dst[0] = 0; // PNG filter type None (fastest deflate)
+        uint8_t *d = dst + 1;
+        if (is_rgba) {
+            for (size_t x = 0; x < w; x++) {
+                d[0] = src[0];
+                d[1] = src[1];
+                d[2] = src[2];
+                d += 3;
+                src += 4;
+            }
+        } else {
+            // CoreSimulator standard 32BGRA
+            for (size_t x = 0; x < w; x++) {
+                d[0] = src[2];
+                d[1] = src[1];
+                d[2] = src[0];
+                d += 3;
+                src += 4;
+            }
+        }
+    }
+    IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+
+    uLong bound = compressBound((uLong)raw_len);
+    uint8_t *comp = (uint8_t *)malloc(bound);
+    if (!comp) {
+        free(raw);
+        if (err_out) *err_out = strdup("OOM allocating zlib buffer");
+        return NO;
+    }
+
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    if (deflateInit(&zs, Z_BEST_SPEED) != Z_OK) {
+        free(raw);
+        free(comp);
+        if (err_out) *err_out = strdup("deflateInit failed");
+        return NO;
+    }
+    zs.next_in = (Bytef *)raw;
+    zs.avail_in = (uInt)raw_len;
+    zs.next_out = (Bytef *)comp;
+    zs.avail_out = (uInt)bound;
+    int zrc = deflate(&zs, Z_FINISH);
+    uLong comp_len = zs.total_out;
+    deflateEnd(&zs);
+    free(raw);
+
+    if (zrc != Z_STREAM_END) {
+        free(comp);
+        if (err_out) *err_out = strdup("zlib deflate failed");
+        return NO;
+    }
+
+    FILE *fp = fopen(out_path, "wb");
+    if (!fp) {
+        free(comp);
+        if (err_out) *err_out = strdup("fopen output PNG failed");
+        return NO;
+    }
+    static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    uint8_t ihdr[13];
+    write_be32(ihdr, (uint32_t)w);
+    write_be32(ihdr + 4, (uint32_t)h);
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 2; // RGB
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+
+    BOOL ok = (fwrite(sig, 1, 8, fp) == 8)
+        && write_png_chunk(fp, "IHDR", ihdr, 13)
+        && write_png_chunk(fp, "IDAT", comp, (uint32_t)comp_len)
+        && write_png_chunk(fp, "IEND", NULL, 0);
+    fclose(fp);
+    free(comp);
+    if (!ok && err_out) *err_out = strdup("Failed writing PNG file");
+    return ok;
+}
+
+static IOSurfaceRef extract_surface_from_obj(id obj) {
+    if (!obj) return NULL;
+    if (CFGetTypeID((__bridge CFTypeRef)obj) == IOSurfaceGetTypeID()) {
+        return (__bridge IOSurfaceRef)obj;
+    }
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *d = (NSDictionary *)obj;
+        id cand = d[@"framebufferSurface"] ?: d[@"maskedFramebufferSurface"] ?: d[@"ioSurface"];
+        if (cand && CFGetTypeID((__bridge CFTypeRef)cand) == IOSurfaceGetTypeID()) {
+            return (__bridge IOSurfaceRef)cand;
+        }
+        for (id v in d.allValues) {
+            if (CFGetTypeID((__bridge CFTypeRef)v) == IOSurfaceGetTypeID()) {
+                return (__bridge IOSurfaceRef)v;
+            }
+        }
+    }
+    return NULL;
+}
+
+static IOSurfaceRef get_display_surface(const char *udid_c, id device, const char *display_c, char **err_out) {
+    NSString *disp = (display_c && display_c[0]) ? [NSString stringWithUTF8String:display_c] : @"primary";
+    NSString *cacheKey = [NSString stringWithFormat:@"%s:%@", udid_c, disp];
+
+    // Fast path: cached active display descriptor (calling framebufferSurface is <0.05ms & always fresh!)
+    id cachedDesc = g_displaySurfaces[cacheKey];
+    if (cachedDesc) {
+        id obj = ((id (*)(id, SEL))objc_msgSend)(cachedDesc, sel_registerName("framebufferSurface"));
+        IOSurfaceRef s = extract_surface_from_obj(obj);
+        if (s && IOSurfaceGetWidth(s) > 0 && IOSurfaceGetHeight(s) > 0) {
+            return s;
+        }
+        [g_displaySurfaces removeObjectForKey:cacheKey];
+    }
+
+    if (![device respondsToSelector:sel_registerName("io")]) {
+        if (err_out) *err_out = strdup("SimDevice does not respond to io");
+        return NULL;
+    }
+    id io = ((id (*)(id, SEL))objc_msgSend)(device, sel_registerName("io"));
+    if (!io || ![io respondsToSelector:sel_registerName("ioPorts")]) {
+        if (err_out) *err_out = strdup("SimDeviceIOClient unavailable");
+        return NULL;
+    }
+
+    BOOL wantSecondary = [disp isEqualToString:@"secondary"] || [disp isEqualToString:@"external"] || [disp isEqualToString:@"1"];
+    NSArray *ports = ((id (*)(id, SEL))objc_msgSend)(io, sel_registerName("ioPorts"));
+
+    NSMutableArray *activePrimary = [NSMutableArray array];
+    NSMutableArray *activeSecondary = [NSMutableArray array];
+    for (id port in ports) {
+        if (![port respondsToSelector:sel_registerName("portIdentifier")]) continue;
+        id pid = ((id (*)(id, SEL))objc_msgSend)(port, sel_registerName("portIdentifier"));
+        if (![[pid description] isEqualToString:@"com.apple.framebuffer.display"]) continue;
+        id desc = ((id (*)(id, SEL))objc_msgSend)(port, sel_registerName("descriptor"));
+        if (!desc || ![desc respondsToSelector:sel_registerName("framebufferSurface")]) continue;
+
+        id fb = ((id (*)(id, SEL))objc_msgSend)(desc, sel_registerName("framebufferSurface"));
+        IOSurfaceRef s = extract_surface_from_obj(fb);
+        if (!s || IOSurfaceGetWidth(s) == 0 || IOSurfaceGetHeight(s) == 0) continue;
+
+        unsigned short dcls = 0;
+        if ([desc respondsToSelector:sel_registerName("state")]) {
+            id st = ((id (*)(id, SEL))objc_msgSend)(desc, sel_registerName("state"));
+            if (st && [st respondsToSelector:sel_registerName("displayClass")]) {
+                dcls = ((unsigned short (*)(id, SEL))objc_msgSend)(st, sel_registerName("displayClass"));
+            }
+        }
+        if (dcls == 0) {
+            [activePrimary addObject:desc];
+        } else {
+            [activeSecondary addObject:desc];
+        }
+    }
+
+    id chosen = nil;
+    if (wantSecondary) {
+        chosen = activeSecondary.firstObject ?: (activePrimary.count > 1 ? activePrimary[1] : activePrimary.firstObject);
+    } else {
+        chosen = activePrimary.firstObject ?: activeSecondary.firstObject;
+    }
+    if (!chosen) {
+        if (err_out) *err_out = strdup("No active IOSurface available on SimDevice display port");
+        return NULL;
+    }
+
+    g_displaySurfaces[cacheKey] = chosen;
+    id fb = ((id (*)(id, SEL))objc_msgSend)(chosen, sel_registerName("framebufferSurface"));
+    return extract_surface_from_obj(fb);
+}
+
+int sim_screenshot(const char *udid, const char *out_path, const char *display_name, char **err_out) {
+    @autoreleasepool {
+        if (!ensure_core_simulator(err_out)) return -1;
+        id device = find_device(udid, err_out);
+        if (!device) return -1;
+        IOSurfaceRef surf = get_display_surface(udid, device, display_name, err_out);
+        if (!surf) return -1;
+        return encode_surface_png(surf, out_path, err_out) ? 0 : -1;
     }
 }
 
