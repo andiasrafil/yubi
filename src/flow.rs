@@ -132,31 +132,25 @@ fn resolve_tap_coords(platform: &str, target: &str, rest: &str) -> Result<(f64, 
             .ok_or_else(|| format!("Ref '{}' not found", parts[0]));
     }
     if parts[0] == "--id" && parts.len() >= 2 {
-        for attempt in 0..3 {
-            let mut cached = refs::load_refs(target);
-            if refs::find_by_id(&cached, parts[1]).is_none() || attempt > 0 {
-                let _ = if platform == "ios" { ios::describe_ui(target) } else { android::describe_ui(target, false) };
-                cached = refs::load_refs(target);
-            }
+        for attempt in 0..15 {
+            let _ = if platform == "ios" { ios::describe_ui(target) } else { android::describe_ui(target, false) };
+            let cached = refs::load_refs(target);
             if let Some(c) = refs::find_by_id(&cached, parts[1]) {
                 return Ok(c);
             }
-            if attempt < 2 { std::thread::sleep(Duration::from_millis(250)); }
+            if attempt < 14 { std::thread::sleep(Duration::from_millis(80)); }
         }
         return Err(format!("id='{}' not found", parts[1]));
     }
     if parts[0] == "--label" && parts.len() >= 2 {
         let lbl = rest.strip_prefix("--label").unwrap_or("").trim().trim_matches('"');
-        for attempt in 0..3 {
-            let mut cached = refs::load_refs(target);
-            if refs::find_by_label(&cached, lbl).is_none() || attempt > 0 {
-                let _ = if platform == "ios" { ios::describe_ui(target) } else { android::describe_ui(target, false) };
-                cached = refs::load_refs(target);
-            }
+        for attempt in 0..15 {
+            let _ = if platform == "ios" { ios::describe_ui(target) } else { android::describe_ui(target, false) };
+            let cached = refs::load_refs(target);
             if let Some(c) = refs::find_by_label(&cached, lbl) {
                 return Ok(c);
             }
-            if attempt < 2 { std::thread::sleep(Duration::from_millis(250)); }
+            if attempt < 14 { std::thread::sleep(Duration::from_millis(80)); }
         }
         return Err(format!("label='{}' not found", lbl));
     }
@@ -536,10 +530,10 @@ pub fn run_unified_flow(platform: &str, target: &str, file: &str) -> Result<(), 
                 let needle = line[15..].trim().trim_matches('"');
                 let q = needle.to_lowercase();
                 let mut ok = false;
-                for attempt in 0..3 {
+                for attempt in 0..18 {
                     let tree = if platform == "ios" { ios::describe_ui(target)? } else { android::describe_ui(target, false)? };
                     if tree.to_lowercase().contains(&q) { ok = true; break; }
-                    if attempt < 2 { std::thread::sleep(Duration::from_millis(250)); }
+                    if attempt < 17 { std::thread::sleep(Duration::from_millis(80)); }
                 }
                 if !ok {
                     return Err(format!("step {} assert-visible '{}' FAILED", step, needle));

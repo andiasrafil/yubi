@@ -353,8 +353,44 @@ fn json_int_field(obj: &str, key: &str) -> i32 {
 fn parse_ios_ax_json(json: &str) -> Vec<crate::refs::UiRef> {
     let mut out = Vec::new();
     let mut idx = 1usize;
-    for chunk in json.split("{\"frame\":") {
-        if !chunk.contains("\"role\"") && !chunk.contains("\"label\"") {
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    let n = bytes.len();
+    while i < n {
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        // Scan balanced top-level element object { ... } (handles nested "frame":{...} & strings)
+        let start = i;
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut esc = false;
+        while i < n {
+            let b = bytes[i];
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+            } else if b == b'"' {
+                in_str = true;
+            } else if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    i += 1;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let chunk = &json[start..i];
+        if !chunk.contains("\"frame\"") {
             continue;
         }
         let x = json_int_field(chunk, "x");

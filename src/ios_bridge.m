@@ -43,7 +43,8 @@ static NSMutableDictionary<NSString *, id> *g_devices = nil;
 static NSMutableDictionary<NSString *, NSValue *> *g_ptsCache = nil;
 static NSMutableDictionary<NSString *, id> *g_hidClients = nil;
 static NSMutableDictionary<NSString *, id> *g_displaySurfaces = nil;
-static NSMutableDictionary<NSString *, NSUUID *> *g_displayTokens = nil;
+static NSMutableDictionary<NSString *, id> *g_axSessions = nil;
+static BOOL g_xctLoaded = NO;
 
 static BOOL ensure_core_simulator(char **err_out) {
     if (g_csLoaded) return YES;
@@ -52,6 +53,10 @@ static BOOL ensure_core_simulator(char **err_out) {
     if (!cs) {
         if (err_out) *err_out = strdup("Failed to dlopen CoreSimulator.framework");
         return NO;
+    }
+    if (!g_axLoaded) {
+        dlopen("/System/Library/PrivateFrameworks/AccessibilityPlatformTranslation.framework/AccessibilityPlatformTranslation", RTLD_NOW);
+        g_axLoaded = YES;
     }
 
     Class ctxCls = objc_getClass("SimServiceContext");
@@ -70,7 +75,7 @@ static BOOL ensure_core_simulator(char **err_out) {
     g_ptsCache = [NSMutableDictionary dictionary];
     g_hidClients = [NSMutableDictionary dictionary];
     g_displaySurfaces = [NSMutableDictionary dictionary];
-    g_displayTokens = [NSMutableDictionary dictionary];
+    g_axSessions = [NSMutableDictionary dictionary];
     g_csLoaded = YES;
     return YES;
 }
@@ -248,126 +253,15 @@ static BOOL send_hid_message_sync(id client, void *msg, char **err_out) {
     return YES;
 }
 
-// MARK: - Accessibility Bridge Delegate for AXPTranslator (AXPTranslationTokenDelegateHelper)
-
-typedef id (^BonsaiAXBridgeBlock)(id request);
-
-@interface BonsaiAXBridge : NSObject
-@property (nonatomic, strong) id simDevice;
-@end
-
-@implementation BonsaiAXBridge
-- (BonsaiAXBridgeBlock)accessibilityTranslationDelegateBridgeCallback {
-    return [self accessibilityTranslationDelegateBridgeCallbackWithToken:nil];
-}
-- (BonsaiAXBridgeBlock)accessibilityTranslationDelegateBridgeCallbackWithToken:(NSString *)token {
-    id device = self.simDevice;
-    return ^id(id request) {
-        if (!device || !request) return nil;
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        __block id result = nil;
-        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
-        SEL sendSel = sel_registerName("sendAccessibilityRequestAsync:completionQueue:completionHandler:");
-        ((void (*)(id, SEL, id, dispatch_queue_t, id))objc_msgSend)(
-            device, sendSel, request, q, ^(id response) {
-                result = response;
-                dispatch_semaphore_signal(sem);
-            }
-        );
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
-        return result;
-    };
-}
-- (id)accessibilityTranslationRootParent {
-    return nil;
-}
-- (id)accessibilityTranslationRootParentWithToken:(NSString *)token {
-    return nil;
-}
-- (CGRect)accessibilityTranslationConvertPlatformFrameToSystem:(CGRect)rect {
-    return rect;
-}
-- (CGRect)accessibilityTranslationConvertPlatformFrameToSystem:(CGRect)rect withToken:(NSString *)token {
-    return rect;
-}
-@end
-
-static NSMutableDictionary<NSString *, BonsaiAXBridge *> *g_axBridges = nil;
-
-static void collect_ax_element(id elem, NSMutableArray *out, int depth) {
-    if (!elem || depth > 25 || out.count > 1000) return;
-
-    NSString *role = @"";
-    NSString *label = @"";
-    NSString *identifier = @"";
-    NSString *value = @"";
-    BOOL enabled = YES;
-    CGRect frame = CGRectZero;
-
-    if ([elem respondsToSelector:@selector(accessibilityRole)]) {
-        id r = [elem performSelector:@selector(accessibilityRole)];
-        if ([r isKindOfClass:[NSString class]]) role = r;
-    }
-    if ([elem respondsToSelector:@selector(accessibilityLabel)]) {
-        id l = [elem performSelector:@selector(accessibilityLabel)];
-        if ([l isKindOfClass:[NSString class]]) label = l;
-    }
-    if (label.length == 0 && [elem respondsToSelector:@selector(accessibilityTitle)]) {
-        id t = [elem performSelector:@selector(accessibilityTitle)];
-        if ([t isKindOfClass:[NSString class]]) label = t;
-    }
-    if ([elem respondsToSelector:@selector(accessibilityIdentifier)]) {
-        id ident = [elem performSelector:@selector(accessibilityIdentifier)];
-        if ([ident isKindOfClass:[NSString class]]) identifier = ident;
-    }
-    if ([elem respondsToSelector:@selector(accessibilityValue)]) {
-        id v = [elem performSelector:@selector(accessibilityValue)];
-        if (v) value = [NSString stringWithFormat:@"%@", v];
-    }
-    if ([elem respondsToSelector:@selector(isAccessibilityEnabled)]) {
-        enabled = ((BOOL (*)(id, SEL))objc_msgSend)(elem, @selector(isAccessibilityEnabled));
-    }
-    if ([elem respondsToSelector:@selector(accessibilityFrame)]) {
-        frame = ((CGRect (*)(id, SEL))objc_msgSend)(elem, @selector(accessibilityFrame));
-    }
-
-    if (frame.size.width > 0 && frame.size.height > 0 &&
-        (role.length > 0 || label.length > 0 || identifier.length > 0)) {
-        [out addObject:@{
-            @"role": role ?: @"",
-            @"identifier": identifier ?: @"",
-            @"label": label ?: @"",
-            @"value": value ?: @"",
-            @"enabled": @(enabled),
-            @"frame": @{
-                @"x": @((int)frame.origin.x),
-                @"y": @((int)frame.origin.y),
-                @"width": @((int)frame.size.width),
-                @"height": @((int)frame.size.height),
-            }
-        }];
-    }
-
-    if ([elem respondsToSelector:@selector(accessibilityChildren)]) {
-        id children = [elem performSelector:@selector(accessibilityChildren)];
-        if ([children isKindOfClass:[NSArray class]]) {
-            for (id child in (NSArray *)children) {
-                collect_ax_element(child, out, depth + 1);
-            }
-        }
-    }
-}
-
 // MARK: - Exported C ABI for Rust
 
 int sim_prewarm(const char *udid, char **err_out) {
     @autoreleasepool {
-        if (!ensure_hid(err_out)) return -1;
+        if (!ensure_core_simulator(err_out)) return -1;
         id device = find_device(udid, err_out);
         if (!device) return -1;
         (void)get_cached_screen_points(udid, device);
-        id client = get_hid_client(udid, device, err_out);
-        return client ? 0 : -1;
+        return 0;
     }
 }
 
@@ -1030,77 +924,359 @@ static void collect_axui_from_simulator(NSString *devName, CGSize pts, NSMutable
     }
 }
 
+// MARK: - Headless iOS Simulator Accessibility (Direct Type:5 Batched AXPTranslatorRequest + Lazy DTX Bootstrap)
+
+@interface YubiDaemonConnAdapter : NSObject
+@property (nonatomic, strong) id inner;
+@end
+
+@implementation YubiDaemonConnAdapter
+- (void)makeNewDaemonConnectionWithCompletion:(void (^)(id, NSError *))completion {
+    ((void (*)(id, SEL, id))objc_msgSend)(self.inner, sel_registerName("makeConnectionWithCompletion:"), ^(id dtxConn, NSError *err) {
+        if (!dtxConn || err) {
+            completion(nil, err);
+            return;
+        }
+        Class ppCls = objc_getClass("XCTDaemonProxyProvider");
+        id pp = ((id (*)(id, SEL, id))objc_msgSend)([ppCls alloc], sel_registerName("initWithConnection:"), dtxConn);
+        completion(pp, nil);
+    });
+}
+- (void)invalidate {
+    if ([self.inner respondsToSelector:sel_registerName("invalidate")]) {
+        ((void (*)(id, SEL))objc_msgSend)(self.inner, sel_registerName("invalidate"));
+    }
+}
+@end
+
+static id send_ax_request(id device, id req, double timeout_sec) {
+    if (!device || !req) return nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block id result = nil;
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    ((void (*)(id, SEL, id, dispatch_queue_t, id))objc_msgSend)(
+        device,
+        sel_registerName("sendAccessibilityRequestAsync:completionQueue:completionHandler:"),
+        req, q, ^(id response) {
+            result = response;
+            dispatch_semaphore_signal(sem);
+        }
+    );
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout_sec * (double)NSEC_PER_SEC)));
+    return result;
+}
+
+static id get_frontmost_ax_object(id device, uint32_t display_id) {
+    Class reqCls = objc_getClass("AXPTranslatorRequest");
+    Class objCls = objc_getClass("AXPTranslationObject");
+    if (!reqCls || !objCls) return nil;
+    id r4 = ((id (*)(id, SEL, id))objc_msgSend)((id)reqCls, sel_registerName("requestWithTranslation:"), [objCls new]);
+    ((void (*)(id, SEL, NSUInteger))objc_msgSend)(r4, sel_registerName("setRequestType:"), 4); // FrontmostApplication
+    ((void (*)(id, SEL, id))objc_msgSend)(r4, sel_registerName("setParameters:"), @{@"displayId": @(display_id)});
+    id resp = send_ax_request(device, r4, 3.0);
+    if (!resp || ![resp respondsToSelector:sel_registerName("translationResponse")]) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(resp, sel_registerName("translationResponse"));
+}
+
+static void post_sim_ax_darwin_notifications(id device) {
+    NSArray<NSString *> *notes = @[
+        @"com.apple.accessibility.application.status",
+        @"com.apple.accessibility.status",
+        @"com.apple.accessibility.api",
+    ];
+    for (NSString *n in notes) {
+        NSError *ne = nil;
+        if ([device respondsToSelector:sel_registerName("darwinNotificationSetState:name:error:")]) {
+            ((BOOL (*)(id, SEL, uint64_t, id, NSError **))objc_msgSend)(
+                device, sel_registerName("darwinNotificationSetState:name:error:"), 1ULL, n, &ne);
+        }
+        if ([device respondsToSelector:sel_registerName("postDarwinNotification:error:")]) {
+            ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(
+                device, sel_registerName("postDarwinNotification:error:"), n, &ne);
+        }
+    }
+}
+
+static BOOL session_load_ax(id session, BOOL dbg) {
+    CFAbsoluteTime t1 = CFAbsoluteTimeGetCurrent();
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block BOOL loaded = NO;
+    __block NSError *loadErr = nil;
+    ((void (*)(id, SEL, double, id))objc_msgSend)(
+        session,
+        sel_registerName("loadAccessibilityWithTimeout:reply:"),
+        10.0,
+        ^(BOOL ok, NSError *e) {
+            loaded = ok;
+            loadErr = e;
+            dispatch_semaphore_signal(sem);
+        }
+    );
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)));
+    if (dbg) fprintf(stderr, "[yubi-ax] loadAX=%.0fms ok=%d err=%s\n",
+        (CFAbsoluteTimeGetCurrent() - t1) * 1000.0, loaded, loadErr ? loadErr.localizedDescription.UTF8String : "none");
+    return loaded;
+}
+
+static void session_register_pid(id session, int32_t pid, BOOL dbg) {
+    if (pid <= 0 || ![session respondsToSelector:sel_registerName("registerForAXNotificationsForApplicationWithPID:timeout:completion:")]) return;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block BOOL okRes = NO;
+    ((void (*)(id, SEL, int32_t, double, id))objc_msgSend)(
+        session,
+        sel_registerName("registerForAXNotificationsForApplicationWithPID:timeout:completion:"),
+        pid, 3.0,
+        ^(BOOL ok, NSError *e) {
+            (void)e;
+            okRes = ok;
+            dispatch_semaphore_signal(sem);
+        }
+    );
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)));
+    if (dbg) fprintf(stderr, "[yubi-ax] registerForAX pid=%d ok=%d\n", pid, okRes);
+}
+
+static void fast_walk_ax(id device, id transObj, NSMutableArray *out, int depth);
+
+static int bootstrap_headless_ax(const char *udid_c, id device, NSMutableArray *out) {
+    NSString *key = [NSString stringWithUTF8String:udid_c];
+    if (g_axSessions[key]) return 1; // already bootstrapped
+
+    BOOL dbg = getenv("YUBI_DEBUG_AX") != NULL;
+    if (!g_xctLoaded) {
+        dlopen("/Applications/Xcode.app/Contents/SharedFrameworks/DTXConnectionServices.framework/DTXConnectionServices", RTLD_NOW);
+        dlopen("/Applications/Xcode.app/Contents/SharedFrameworks/XCTDaemonControl.framework/XCTDaemonControl", RTLD_NOW);
+        dlopen("/Applications/Xcode.app/Contents/SharedFrameworks/XCTAutomationSupport.framework/XCTAutomationSupport", RTLD_NOW);
+        dlopen("/Applications/Xcode.app/Contents/SharedFrameworks/XCUIAutomation.framework/XCUIAutomation", RTLD_NOW);
+        g_xctLoaded = YES;
+    }
+
+    Class cfgCls = objc_getClass("XCTDaemonConnectionConfiguration");
+    Class sessCls = objc_getClass("XCUIDeviceRemoteAutomationSession");
+    if (!cfgCls || !sessCls) {
+        if (dbg) fprintf(stderr, "[yubi-ax] missing cfgCls=%p sessCls=%p\n", cfgCls, sessCls);
+        return 0;
+    }
+
+    id cfg = [[cfgCls alloc] init];
+    id prov = ((id (*)(id, SEL, id, NSInteger))objc_msgSend)(cfg, sel_registerName("connectionProviderForSimulatorDevice:type:"), device, 1);
+    if (!prov) {
+        if (dbg) fprintf(stderr, "[yubi-ax] prov is nil\n");
+        return 0;
+    }
+
+    YubiDaemonConnAdapter *adapter = [YubiDaemonConnAdapter new];
+    adapter.inner = prov;
+
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block id session = nil;
+    __block NSError *sessErr = nil;
+    ((void (*)(id, SEL, id, id))objc_msgSend)(
+        (id)sessCls,
+        sel_registerName("requestSessionWithDaemonConnectionProvider:completion:"),
+        adapter,
+        ^(id s, NSError *e) {
+            session = s;
+            sessErr = e;
+            dispatch_semaphore_signal(sem);
+        }
+    );
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)));
+    double tSess = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+    if (!session) {
+        if (dbg) fprintf(stderr, "[yubi-ax] session nil in %.0fms err=%s\n", tSess, sessErr ? sessErr.localizedDescription.UTF8String : "timeout");
+        return 0;
+    }
+
+    if ([session respondsToSelector:sel_registerName("enableAutomationModeWithError:")]) {
+        NSError *aErr = nil;
+        ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(session, sel_registerName("enableAutomationModeWithError:"), &aErr);
+    }
+
+    BOOL loaded = session_load_ax(session, dbg);
+    if (dbg) fprintf(stderr, "[yubi-ax] sess=%.0fms loaded=%d\n", tSess, loaded);
+
+    if (loaded) {
+        id fm = get_frontmost_ax_object(device, 0);
+        if (fm) fast_walk_ax(device, fm, out, 0);
+
+        // If the foreground app was already running before Accessibility loaded, force it to attach UIKit.axbundle!
+        if (out.count == 0) {
+            int32_t pid = fm ? ((int32_t (*)(id, SEL))objc_msgSend)(fm, sel_registerName("pid")) : -1;
+            post_sim_ax_darwin_notifications(device);
+            session_register_pid(session, pid, dbg);
+            usleep(200000);
+            fm = get_frontmost_ax_object(device, 0);
+            if (fm) fast_walk_ax(device, fm, out, 0);
+        }
+
+        // Last-resort clean 1->0->1 edge cycle inside accessibilityd if app still missed initial enable
+        if (out.count == 0 && [session respondsToSelector:sel_registerName("unloadAccessibility:")]) {
+            if (dbg) fprintf(stderr, "[yubi-ax] cycling unloadAccessibility -> loadAccessibility\n");
+            dispatch_semaphore_t semU = dispatch_semaphore_create(0);
+            ((void (*)(id, SEL, id))objc_msgSend)(session, sel_registerName("unloadAccessibility:"), ^(id a, id b) {
+                (void)a; (void)b;
+                dispatch_semaphore_signal(semU);
+            });
+            dispatch_semaphore_wait(semU, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)));
+            usleep(200000);
+            (void)session_load_ax(session, dbg);
+            post_sim_ax_darwin_notifications(device);
+            usleep(250000);
+            fm = get_frontmost_ax_object(device, 0);
+            if (fm) {
+                int32_t pid = ((int32_t (*)(id, SEL))objc_msgSend)(fm, sel_registerName("pid"));
+                session_register_pid(session, pid, dbg);
+                usleep(150000);
+                fast_walk_ax(device, fm, out, 0);
+            }
+        }
+    }
+
+    if ([session respondsToSelector:sel_registerName("invalidate")]) {
+        ((void (*)(id, SEL))objc_msgSend)(session, sel_registerName("invalidate"));
+    }
+    if ([adapter respondsToSelector:sel_registerName("invalidate")]) {
+        [adapter invalidate];
+    }
+    if (loaded && out.count > 0) {
+        g_axSessions[key] = @YES;
+        return 2;
+    }
+    return 0;
+}
+
+static NSString *axp_role_name(id roleObj, id roleDescObj) {
+    if ([roleDescObj isKindOfClass:[NSString class]] && [(NSString *)roleDescObj length] > 0) {
+        return (NSString *)roleDescObj;
+    }
+    if ([roleObj isKindOfClass:[NSString class]] && [(NSString *)roleObj length] > 0) {
+        return (NSString *)roleObj;
+    }
+    if ([roleObj isKindOfClass:[NSNumber class]]) {
+        switch ([(NSNumber *)roleObj integerValue]) {
+            case 1:  return @"AXApplication";
+            case 2:  return @"AXButton";
+            case 3:  return @"AXCheckBox";
+            case 4:  return @"AXComboBox";
+            case 5:  return @"AXGroup";
+            case 6:  return @"AXHeading";
+            case 7:  return @"AXImage";
+            case 8:  return @"AXLink";
+            case 9:  return @"AXList";
+            case 10: return @"AXMenu";
+            case 11: return @"AXMenuItem";
+            case 12: return @"AXPopUpButton";
+            case 13: return @"AXRadioButton";
+            case 14: return @"AXScrollArea";
+            case 15: return @"AXSlider";
+            case 16: return @"AXStaticText";
+            case 17: return @"AXSwitch";
+            case 18: return @"AXTabGroup";
+            case 19: return @"AXTextArea";
+            case 20: return @"AXTextField";
+            case 21: return @"AXToolbar";
+            case 22: return @"AXWebArea";
+            case 23: return @"AXWindow";
+            default: break;
+        }
+    }
+    return @"AXGroup";
+}
+
+static void fast_walk_ax(id device, id transObj, NSMutableArray *out, int depth) {
+    if (!transObj || depth > 22 || out.count > 600) return;
+    Class reqCls = objc_getClass("AXPTranslatorRequest");
+    id req = ((id (*)(id, SEL, id))objc_msgSend)((id)reqCls, sel_registerName("requestWithTranslation:"), transObj);
+    ((void (*)(id, SEL, NSUInteger))objc_msgSend)(req, sel_registerName("setRequestType:"), 5); // MultipleAttributes batch
+    // 45=Role, 33=Label, 25=Identifier, 21=Frame, 53=Value, 27=IsEnabled, 8=Children
+    ((void (*)(id, SEL, id))objc_msgSend)(req, sel_registerName("setParameters:"), @{
+        @"attributes": @[@45, @33, @25, @21, @53, @27, @8]
+    });
+    id resp = send_ax_request(device, req, 3.0);
+    id rd = (resp && [resp respondsToSelector:sel_registerName("resultData")])
+        ? ((id (*)(id, SEL))objc_msgSend)(resp, sel_registerName("resultData"))
+        : nil;
+    if (![rd isKindOfClass:[NSDictionary class]]) {
+        if (depth == 0 && getenv("YUBI_DEBUG_AX")) {
+            fprintf(stderr, "[yubi-ax] fast_walk depth=0 rd=%s resp=%s\n",
+                rd ? object_getClassName(rd) : "nil",
+                resp ? [[resp description] UTF8String] : "nil");
+        }
+        return;
+    }
+
+    NSDictionary *map = (NSDictionary *)rd;
+    if (depth <= 1 && getenv("YUBI_DEBUG_AX")) {
+        fprintf(stderr, "[yubi-ax] d=%d keys=%lu kids=%lu role=%s lbl=%s id=%s fr=%s\n",
+            depth, (unsigned long)map.count,
+            [map[@8] isKindOfClass:[NSArray class]] ? (unsigned long)[(NSArray *)map[@8] count] : 0UL,
+            map[@45] ? [[map[@45] description] UTF8String] : "nil",
+            map[@33] ? [[map[@33] description] UTF8String] : "nil",
+            map[@25] ? [[map[@25] description] UTF8String] : "nil",
+            map[@21] ? [[map[@21] description] UTF8String] : "nil");
+    }
+    NSString *role = axp_role_name(map[@45], nil);
+    NSString *label = [map[@33] isKindOfClass:[NSString class]] ? map[@33] : @"";
+    NSString *identifier = [map[@25] isKindOfClass:[NSString class]] ? map[@25] : @"";
+    NSString *value = @"";
+    id valObj = map[@53];
+    if ([valObj isKindOfClass:[NSString class]]) value = valObj;
+    else if ([valObj isKindOfClass:[NSNumber class]]) value = [(NSNumber *)valObj stringValue];
+
+    BOOL enabled = [map[@27] isKindOfClass:[NSNumber class]] ? [(NSNumber *)map[@27] boolValue] : YES;
+    CGRect frame = [map[@21] isKindOfClass:[NSValue class]] ? [(NSValue *)map[@21] rectValue] : CGRectZero;
+
+    if (frame.size.width > 0 && frame.size.height > 0 &&
+        (label.length > 0 || identifier.length > 0 || value.length > 0)) {
+        [out addObject:@{
+            @"role": role ?: @"",
+            @"identifier": identifier ?: @"",
+            @"label": label ?: @"",
+            @"value": value ?: @"",
+            @"enabled": @(enabled),
+            @"frame": @{
+                @"x": @((int)round(frame.origin.x)),
+                @"y": @((int)round(frame.origin.y)),
+                @"width": @((int)round(frame.size.width)),
+                @"height": @((int)round(frame.size.height)),
+            }
+        }];
+    }
+
+    id kids = map[@8];
+    if ([kids isKindOfClass:[NSArray class]]) {
+        for (id child in (NSArray *)kids) {
+            fast_walk_ax(device, child, out, depth + 1);
+        }
+    }
+}
+
 char *sim_describe_ui_json(const char *udid, char **err_out) {
     @autoreleasepool {
         if (!ensure_ax(err_out)) return NULL;
         id device = find_device(udid, err_out);
         if (!device) return NULL;
 
-        Class translatorCls = objc_getClass("AXPTranslator");
-        if (!translatorCls) {
-            if (err_out) *err_out = strdup("AXPTranslator class not found");
-            return NULL;
-        }
-        id translator = nil;
-        if ([translatorCls respondsToSelector:sel_registerName("sharedmacOSInstance")]) {
-            translator = ((id (*)(id, SEL))objc_msgSend)((id)translatorCls, sel_registerName("sharedmacOSInstance"));
-        }
-        if (!translator) {
-            translator = ((id (*)(id, SEL))objc_msgSend)((id)translatorCls, sel_registerName("sharedInstance"));
-        }
-        if (!translator) {
-            if (err_out) *err_out = strdup("AXPTranslator instance nil");
-            return NULL;
-        }
-
-        NSString *token = nil;
-        if ([device respondsToSelector:sel_registerName("accessibilityPlatformTranslationToken")]) {
-            token = ((id (*)(id, SEL))objc_msgSend)(device, sel_registerName("accessibilityPlatformTranslationToken"));
-        }
-        if (!token) token = [NSString stringWithUTF8String:udid];
-
-        if (!g_axBridges) g_axBridges = [NSMutableDictionary dictionary];
-        BonsaiAXBridge *bridge = g_axBridges[token];
-        if (!bridge) {
-            bridge = [[BonsaiAXBridge alloc] init];
-            bridge.simDevice = device;
-            g_axBridges[token] = bridge;
-        }
-        if ([translator respondsToSelector:sel_registerName("setSupportsDelegateTokens:")]) {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(translator, sel_registerName("setSupportsDelegateTokens:"), YES);
-        }
-        if ([translator respondsToSelector:sel_registerName("setBridgeDelegate:")]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(translator, sel_registerName("setBridgeDelegate:"), bridge);
-        }
-        if ([translator respondsToSelector:sel_registerName("setBridgeTokenDelegate:")]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(translator, sel_registerName("setBridgeTokenDelegate:"), bridge);
-        }
-        if ([translator respondsToSelector:sel_registerName("registerBridgeTokenDelegate:requestResolvingBehavior:cachedTreeClientType:forToken:")]) {
-            ((void (*)(id, SEL, id, NSUInteger, NSUInteger, id))objc_msgSend)(
-                translator,
-                sel_registerName("registerBridgeTokenDelegate:requestResolvingBehavior:cachedTreeClientType:forToken:"),
-                bridge, 0, 0, token
-            );
-        } else if ([translator respondsToSelector:sel_registerName("setBridgeDelegate:")]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(translator, sel_registerName("setBridgeDelegate:"), bridge);
-        }
-
         NSMutableArray *out = [NSMutableArray array];
-        SEL frontSel = sel_registerName("frontmostApplicationWithDisplayId:bridgeDelegateToken:");
-        if ([translator respondsToSelector:frontSel]) {
-            for (uint32_t disp = 0; disp <= 1 && out.count == 0; disp++) {
-                id frontmost = ((id (*)(id, SEL, uint32_t, id))objc_msgSend)(translator, frontSel, disp, token);
-                if (frontmost && [translator respondsToSelector:sel_registerName("macPlatformElementFromTranslation:")]) {
-                    id macElem = ((id (*)(id, SEL, id))objc_msgSend)(
-                        translator, sel_registerName("macPlatformElementFromTranslation:"), frontmost
-                    );
-                    if (macElem) {
-                        collect_ax_element(macElem, out, 0);
-                    }
-                }
-            }
+
+        // 1. Fast path (~25-40 ms): direct batched Type:5 AXPTranslatorRequest walk!
+        BOOL dbg = getenv("YUBI_DEBUG_AX") != NULL;
+        id fm = get_frontmost_ax_object(device, 0);
+        if (dbg) fprintf(stderr, "[yubi-ax] initial fm=%s pid=%d\n", fm ? [[fm description] UTF8String] : "nil",
+            fm ? ((int (*)(id, SEL))objc_msgSend)(fm, sel_registerName("pid")) : -1);
+        if (fm) {
+            fast_walk_ax(device, fm, out, 0);
+            if (dbg) fprintf(stderr, "[yubi-ax] initial walk count=%lu\n", (unsigned long)out.count);
         }
 
+        // 2. Cold headless boot fallback: lazily bootstrap simulator Accessibility ONCE via DTX, then walk!
+        if (out.count == 0) {
+            (void)bootstrap_headless_ax(udid, device, out);
+        }
+
+        // 3. Final fallback: macOS AXUIElement inspection if Simulator.app GUI is open
         if (out.count == 0) {
             NSString *devName = ((id (*)(id, SEL))objc_msgSend)(device, sel_registerName("name"));
             CGSize pts = get_device_screen_points(device);

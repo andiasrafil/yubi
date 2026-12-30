@@ -2,9 +2,9 @@
 
 **Zero-dependency native UI automation CLI, E2E flow runner, and MCP server for iOS Simulator & Android Emulator.**
 
-One **`740 KB`** single binary built in pure Rust + a tiny Objective-C bridge + an embedded **`7.3 KB`** Android `UiAutomation` `.dex` micro-agent (`zero crates`, `no Node.js`, `no Python`, `no JVM on host`, `no FBSimulatorControl`, `no idb`).
+One **`757 KB`** single binary built in pure Rust + a tiny Objective-C bridge + an embedded **`7.3 KB`** Android `UiAutomation` `.dex` micro-agent (`zero crates`, `no Node.js`, `no Python`, `no JVM on host`, `no FBSimulatorControl`, `no idb`, `no WDA`).
 
-- **iOS Simulator (Direct `CoreSimulator` + `SimulatorKit` + `IOSurface`):** In-process `SimDevice` caching + direct `IOSurface` zero-copy PNG capture + resident keep-alive Unix-socket daemon (`yubi serve`) — **ZERO `xcrun simctl` fork/exec** for `devices` (**`1.25 ms`** warm MCP / **`10.7–14.4 ms`** daemon), `screenshot` (**`36.0 ms`** daemon, min **`24.5 ms`**, **17.9× faster than `simctl io`**), `list-apps` (**`21.7–28.2 ms`**), `launch-app` (**`51.5–103.6 ms`**), `terminate-app` (**`26.6 ms`**), and VSync-safe `IndigoHID` taps (**`40–55 ms`**, **165× faster than XCTest**). Includes **`yubi posture`** (`folded` / `unfolded` / `half` / `geometry WxH`) for dual-display **iPhone Duo** and resizable displays.
+- **iOS Simulator (Direct `CoreSimulator` + `SimulatorKit` + `IOSurface` + Headless `AXPTranslator`):** In-process `SimDevice` caching + direct `IOSurface` zero-copy PNG capture + direct batched `Type:5` `AXPTranslatorRequest` accessibility walk (with one-time lazy headless DTX bootstrap) + resident keep-alive Unix-socket daemon (`yubi serve`) — **ZERO `xcrun simctl` fork/exec & ZERO WDA** for `devices` (**`1.25 ms`** warm MCP / **`10.7–14.4 ms`** daemon), headless `describe-ui` (**`20.0 ms`** warm median, min **`18.8 ms`**, **206× faster than AXe**), `screenshot` (**`36.0 ms`** daemon, min **`24.5 ms`**, **17.9× faster than `simctl io`**), `list-apps` (**`21.7–28.2 ms`**), `launch-app` (**`51.5–103.6 ms`**), `terminate-app` (**`26.6 ms`**), and VSync-safe `IndigoHID` taps (**`40–55 ms`**, **165× faster than XCTest**). Includes **`yubi posture`** (`folded` / `unfolded` / `half` / `geometry WxH`) for dual-display **iPhone Duo** and resizable displays.
 - **Android Emulator & Physical Devices (Direct QEMU Console TCP + Embedded `7.3 KB` `UiAutomation` Agent + ADB Wire Protocol):** Connects directly to QEMU console TCP (`127.0.0.1:<port>`) with `TCP_NODELAY` for **`9.5 ms`** warm MCP / **`12.3 ms`** CLI verified taps, **`0.14 ms`** foldable posture switching, **`247–327 ms`** 6-step gesture flows; plus auto-bootstraps an embedded **`7.3 KB`** on-device `UiAutomation` `.dex` over raw ADB TCP `:5037` (zero APK install, zero `ANDROID_HOME`) for **`7.0 ms`** live UI tree dumps (**282× faster than `uiautomator dump`**) and **`70.0 ms`** live screenshots.
 - **Maestro-Compatible YAML v2 & Batch Runner:** Run `.flow` or Maestro `.yaml` (`appId`, `launchApp`, `stopApp`, `clearState`, `tapOn`, `inputText`, `swipe`, `%` coordinates, `scroll`, `scrollUntilVisible`, `repeat`, `extendedWaitUntil`, `pressKey`, `back`, `openLink`, `waitForAnimationToEnd`, `assertVisible` w/ smart auto-retry, `assertNotVisible`, `takeScreenshot`, `runFlow`, `${ENV_VAR}`) with `yubi test <dir/> --junit report.xml` — **14.1× faster than Maestro**.
 - **Zero-LLM Record & Replay (`yubi record`):** Record any Claude Code / Antigravity MCP or CLI session (`yubi record start` → `yubi record export flow.yaml`) into a deterministic Maestro `.yaml` test that replays in CI with **0 LLM API keys & 0 token cost** — plus `--artifacts <dir>` (auto-saves failure screenshot + crash logs + UI tree) and `--markdown summary.md` for GitHub PR comments.
@@ -53,7 +53,7 @@ One **`740 KB`** single binary built in pure Rust + a tiny Objective-C bridge + 
 
 | Metric | **`yubi` v0.7.0** (Rust + Obj-C + `7.3 KB` dex) | **Mobilewright v1.6.0** (`mobilecli` + Node) | Speedup / Advantage |
 |---|---:|---:|---|
-| **Disk Footprint** | **`740 KB`** (`0.72 MB`, single binary) | `104.8 MB` (`node_modules` + Node; `mobilecli` `17.0 MB`) | **`145×` smaller** |
+| **Disk Footprint** | **`757 KB`** (`0.74 MB`, single binary) | `104.8 MB` (`node_modules` + Node; `mobilecli` `17.0 MB`) | **`142×` smaller** |
 | **CLI Cold Startup (`--version`)** | **`4.20 ms`** *(min `3.37 ms`)* | `56.84 ms` (`mobilewright`) / `5.21 ms` (`mobilecli`) | **`13.5×` / `1.24×`** |
 | **MCP Cold Init + `tools/list`** | **`3.52 ms`** *(20 tools)* | `161.47 ms` *(37 tools, `@mobilewright/mcp`)* | **`45.9×` faster** |
 | **Android `describe-ui` / `snapshot`** | **`7.0 ms`** *(min `6.5 ms`, embedded `7.3 KB` agent)* | `40.4 ms` *(on-device agent)* | **`5.8×` faster** *(282× vs `uiautomator`)* |
@@ -64,9 +64,11 @@ One **`740 KB`** single binary built in pure Rust + a tiny Objective-C bridge + 
 | **Android 6-step gesture flow** | **`247–327 ms`** | `4,367 ms` *(+ `2,155 ms` connect)* | **`13.3× – 20×` faster** |
 | **Android semantic E2E flow** *(Settings nav + assert)* | **`2,371.9 ms`** *(min `2,103.8 ms`, 0 ms connect)* | `4,343.7 ms` *(+ `2,155 ms` connect = `6.50 s`)* | **`1.83× – 2.74×` faster** |
 | **iOS Simulator setup / connect** | **`0 s`** *(zero install)* | `13.83 s` (`agent install`) + `13.11 s` connect | **Instant vs `26.9 s`** |
+| **iOS `describe-ui` / `snapshot` (headless iOS 27.2)** | **`20.0 ms`** *(min `18.8 ms`, batched `Type:5` AX)* | *Timed out* (`mobilecli`) / requires WDA | **`206×` vs AXe (`4.13 s`)** |
 | **iOS `screenshot` (Retina PNG)** | **`36.0 ms`** *(min `24.5 ms`, direct `IOSurface`)* | `102.0 ms` *(on-device agent JS)* | **`2.83×` faster** *(17.9× vs `simctl io`)* |
 | **iOS `tap` (headless)** | **`55.8 ms`** *(min `49.7 ms`, IndigoHID)* | `392.4 ms` (`mobilecli`) / `340.5 ms` (JS) | **`6.1× – 7.0×` faster** |
 | **iOS 6-step gesture flow** | **`1,198.3 ms`** *(total, 0 connect)* | `2,175.6 ms` *(+ `13,112 ms` connect = `15.29 s`)* | **`1.8×` action / `12.8×` total** |
+| **iOS 8-step pure semantic YAML E2E flow** *(headless)* | **`1,717.5 ms`** *(min `1,566.5 ms`, 5/5 pass)* | `2,944.5 ms` *(+ `13.83 s` install + `13.11 s` connect)* | **`1.71×` flow / zero WDA install** |
 
 ### 1. v0.6.0 Hyper-Optimization: Live iOS Simulator (`iPhone 16`, iOS 27.2)
 
@@ -169,7 +171,7 @@ appId: com.example.app
 
 ```bash
 cargo build --release
-# -> target/release/yubi (~703 KB single binary, zero external crates)
+# -> target/release/yubi (~757 KB single binary, zero external crates)
 ```
 
 ## License
